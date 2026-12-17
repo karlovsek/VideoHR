@@ -744,6 +744,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ settings
     def _load_settings(self) -> None:
         s = self.settings
+        # Window size, position, monitor and maximized state from the last session. Qt moves
+        # the window back onto a visible screen if that monitor is no longer connected.
+        geom = s.value("window_geometry")
+        if geom is not None:
+            self.restoreGeometry(geom)
         self.res_box.setCurrentText(s.value("resolution", "1280 x 720"))
         self.method_box.setCurrentText(s.value("method", "POS"))
         # Off by default: many webcam drivers report a placeholder exposure, so "locking" darkens
@@ -754,6 +759,7 @@ class MainWindow(QMainWindow):
 
     def _save_settings(self) -> None:
         s = self.settings
+        s.setValue("window_geometry", self.saveGeometry())
         s.setValue("camera", self.cam_box.currentText())
         s.setValue("resolution", self.res_box.currentText())
         s.setValue("method", self.method_box.currentText())
