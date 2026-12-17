@@ -11,6 +11,7 @@ Settings requests from the UI are queued as commands.
 
 from __future__ import annotations
 
+import math
 import queue
 import shutil
 import subprocess
@@ -22,6 +23,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+from .config import DEFAULT_QUALITY, REC_QUALITY, rec_mb_per_min  # noqa: F401 - re-exported
 
 
 LOCK_VERIFY_S = 1.0  # how long after locking the image is compared with the auto image
@@ -71,58 +74,115 @@ def list_cameras(max_probe: int = 4) -> list[tuple[int, str]]:
     return found
 
 
+def frames_to_write(t: float, t0: float, fps: float, written: int) -> int:
+    """How many output frames a camera frame captured at `t` occupies, so that the video's
+    timeline follows the capture clock (`t0` = capture time of output frame 0).
+
+    1 when the frame is on time; more after a gap (the extra slots repeat the last frame);
+    0 when it arrives more than a frame early (camera faster than its nominal rate). Within
+    one frame of the ideal slot nothing is corrected, so timestamp jitter does not cause
+    drop/duplicate pairs; the video is never more than ~1 frame off real time."""
+    lag = (t - t0) * fps - written  # slots between the writer and this frame's ideal slot
+    if lag <= -1.0:
+        return 0
+    return 1 + max(int(math.floor(lag)), 0)
+
+
 class Recorder:
-    """Raw camera frames -> H.264 mp4 through ffmpeg (OpenCV mp4v fallback, without audio).
+    """Raw frames -> H.264 mp4 through ffmpeg (OpenCV mp4v fallback, without audio).
 
     Frames are encoded on a writer thread: a 2.7 MB pipe write per 720p frame would otherwise
     block the capture thread long enough for the driver to drop frames.
-    audio: (source path, start s, duration s) muxes that part of a source file's audio."""
+
+    Camera frames are written with their capture time (`write(img, t)`): gaps are filled by
+    repeating the last frame and early frames are dropped, so the video runs at real time and
+    stays in sync with audio recorded on the same clock. Without `t` (file export) every frame
+    is written once.
+    quality: a REC_QUALITY key. audio: (source path, start s, duration s) muxes that part of a
+    source file's audio. faststart: index at the front of the file (playable while streamed);
+    camera recordings get it when the sound is muxed in (audio.mux_audio)."""
 
     def __init__(self, path: Path, w: int, h: int, fps: float, max_queue: int = 90,
-                 audio: tuple[Path, float, float] | None = None):
-        self.path = path
-        self.dropped = 0
+                 audio: tuple[Path, float, float] | None = None, quality: str = "Compact",
+                 faststart: bool = False):
+        self.path, self.size, self.fps, self.quality = path, (w, h), fps, quality
+        self.t0: float | None = None  # capture time of the first written frame (timed writes)
+        self.written = 0  # output frames (slots), duplicates included
+        self.duplicated = 0  # slots filled by repeating the previous frame
+        self.dropped = 0  # input frames not written (early, or the encoder fell behind)
+        self.error: str | None = None
         self._q: queue.Queue = queue.Queue(maxsize=max_queue)
         ffmpeg = shutil.which("ffmpeg")
-        self._proc = self._cv = None
+        self._proc = self._cv = self._log_f = None
+        self._log = path.with_name(path.name + ".ffmpeg.log")
         if ffmpeg:
             from .video import audio_args
+            self._log_f = open(self._log, "wb")
             self._proc = subprocess.Popen(
                 [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
                  "-s", f"{w}x{h}", "-r", f"{fps:.3f}", "-i", "-",
-                 *(audio_args(*audio) if audio else []), "-c:v", "libx264",
-                 "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p",
-                 "-movflags", "+faststart", str(path)],
-                stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=w * h * 3,
+                 *(audio_args(*audio) if audio else []), *REC_QUALITY[quality],
+                 *(["-movflags", "+faststart"] if faststart else []), str(path)],
+                stdin=subprocess.PIPE, stderr=self._log_f, bufsize=w * h * 3,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         else:
             self._cv = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
         self._thread = threading.Thread(target=self._run, name="recorder", daemon=True)
         self._thread.start()
 
-    def write(self, img: np.ndarray, block: bool = False) -> None:
-        """Queue the frame. Non-blocking by default (a camera cannot wait: the frame is dropped
-        and counted if the encoder falls behind); `block=True` waits instead (video files)."""
-        if block:
-            self._q.put(img)
-            return
+    @property
+    def duration(self) -> float:
+        return self.written / self.fps if self.fps > 0 else 0.0
+
+    @property
+    def size_mb(self) -> float:
         try:
-            self._q.put_nowait(img)
+            return self.path.stat().st_size / 1e6
+        except OSError:
+            return 0.0
+
+    def write(self, img: np.ndarray, t: float | None = None, block: bool = False) -> None:
+        """Queue the frame. `t`: capture time (camera), aligns the frame to real time.
+        Non-blocking by default (a camera cannot wait: if the encoder falls behind, the frame
+        is dropped and counted; with `t` its slot is filled at the next write); `block=True`
+        waits instead (video files)."""
+        n = 1
+        if t is not None:
+            if self.t0 is None:
+                self.t0 = t
+            n = frames_to_write(t, self.t0, self.fps, self.written)
+            if n == 0:
+                self.dropped += 1
+                return
+        try:
+            self._q.put((img, n), block=block)
         except queue.Full:
             self.dropped += 1
+            return
+        self.written += n
+        self.duplicated += n - 1
 
     def _run(self) -> None:
+        last = None
         while True:
-            img = self._q.get()
-            if img is None:
+            item = self._q.get()
+            if item is None:
                 return
+            img, n = item
             try:
-                if self._proc:
-                    self._proc.stdin.write(memoryview(np.ascontiguousarray(img)))
-                elif self._cv:
-                    self._cv.write(img)
-            except (BrokenPipeError, OSError):
+                for k in range(n):
+                    # gap slots hold the previous frame; the new frame takes the last slot
+                    self._put(last if (k < n - 1 and last is not None) else img)
+            except (BrokenPipeError, OSError) as exc:
+                self.error = self.error or f"Video encoder stopped: {exc}"
                 self._proc = None
+            last = img
+
+    def _put(self, img: np.ndarray) -> None:
+        if self._proc:
+            self._proc.stdin.write(memoryview(np.ascontiguousarray(img)))
+        elif self._cv:
+            self._cv.write(img)
 
     def close(self) -> None:
         self._q.put(None)
@@ -132,9 +192,24 @@ class Recorder:
                 self._proc.stdin.close()
             except OSError:
                 pass
-            self._proc.wait(timeout=60)
+            try:
+                rc = self._proc.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                rc = -1
+            if rc != 0 and self.error is None:
+                self.error = f"Video encoder failed (ffmpeg exit code {rc})"
+            self._proc = None
         if self._cv:
             self._cv.release()
+            self._cv = None
+        if self._log_f is not None:
+            self._log_f.close()
+            self._log_f = None
+            msg = self._log.read_text(errors="replace").strip() if self._log.exists() else ""
+            if msg and self.error:
+                self.error += f": {msg.splitlines()[-1]}"
+            self._log.unlink(missing_ok=True)
 
 
 class Camera(threading.Thread):
@@ -149,8 +224,8 @@ class Camera(threading.Thread):
         self._cv = threading.Condition()
         self._cmds: queue.Queue = queue.Queue()
         self._running = threading.Event()
-        self._recorder: Recorder | None = None
-        self.record_t0: float | None = None  # perf_counter of the first recorded frame
+        self.recorder: Recorder | None = None  # kept after stop() for its statistics
+        self._recording = False
         self.size = (0, 0)
         self.nominal_fps = fps
         self.dropped = 0
@@ -226,10 +301,8 @@ class Camera(threading.Thread):
                     self.dropped += 1
                 self._q.append(Frame(img, t, self._seq))
                 self._cv.notify()
-            if self._recorder:
-                if self.record_t0 is None:
-                    self.record_t0 = t
-                self._recorder.write(img)
+            if self._recording:
+                self.recorder.write(img, t)
         with self._cv:
             self._cv.notify_all()
 
@@ -255,8 +328,11 @@ class Camera(threading.Thread):
     def request_lock(self, lock: bool) -> None:
         self._cmds.put(("lock", lock))
 
-    def start_recording(self, path: Path) -> None:
-        self._cmds.put(("record", path))
+    def start_recording(self, path: Path, quality: str = DEFAULT_QUALITY) -> None:
+        """Record the raw camera frames (no overlay) to `path`, aligned to the capture clock."""
+        if quality not in REC_QUALITY:
+            raise ValueError(f"Unknown recording quality {quality!r}")
+        self._cmds.put(("record", path, quality))
 
     def _do_commands(self) -> None:
         while True:
@@ -270,7 +346,8 @@ class Camera(threading.Thread):
                 self.messages.put(self._lock(cmd[1]))
             elif cmd[0] == "record":
                 w, h = self.size
-                self._recorder = Recorder(cmd[1], w, h, self.nominal_fps)
+                self.recorder = Recorder(cmd[1], w, h, self.nominal_fps, quality=cmd[2])
+                self._recording = True
 
     def _unlock(self) -> tuple[bool, bool]:
         a = self._cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
@@ -314,6 +391,53 @@ class Camera(threading.Thread):
         return "Camera: " + ", ".join(parts)
 
     def _close_recorder(self) -> None:
-        if self._recorder:
-            self._recorder.close()
-            self._recorder = None
+        if self._recording:
+            self._recording = False
+            self.recorder.close()
+
+
+# ---------------------------------------------------------------------------- recording report
+def recording_info(rec: Recorder, started: str, camera: str, audio: str,
+                   audio_offset_s: float | None = None) -> dict:
+    """Contents of recording.json: what was recorded and how well the timeline held.
+
+    started: local start time (ISO). audio: microphone name, or a reason there is no sound."""
+    return {
+        "file": rec.path.name,
+        "started": started,
+        "duration_s": round(rec.duration, 2),
+        "size_mb": round(rec.size_mb, 1),
+        "resolution": f"{rec.size[0]}x{rec.size[1]}",
+        "fps": round(rec.fps, 3),
+        "quality": rec.quality,
+        "codec_args": " ".join(REC_QUALITY[rec.quality]),
+        "camera": camera,
+        "frames_written": rec.written,
+        "frames_duplicated": rec.duplicated,
+        "frames_dropped": rec.dropped,
+        "audio": audio,
+        "audio_offset_s": None if audio_offset_s is None else round(audio_offset_s, 3),
+        "error": rec.error,
+    }
+
+
+def recording_markdown(info: dict) -> str:
+    """Short summary of a recording (recording_info) for the finished-session dialog."""
+    from .report import fmt_ts
+    lines = [
+        "## Recording", "",
+        f"- **File:** {info['file']} ({info['size_mb']:.0f} MB)",
+        f"- **Length:** {fmt_ts(info['duration_s'])}, {info['resolution']} at "
+        f"{info['fps']:.1f} fps, quality *{info['quality']}*",
+        f"- **Frames:** {info['frames_written']} written, {info['frames_duplicated']} repeated "
+        f"to fill gaps, {info['frames_dropped']} dropped",
+        f"- **Sound:** {info['audio']}",
+    ]
+    if info.get("error"):
+        lines.append(f"- **Problem:** {info['error']}")
+    if info["frames_written"] and info["frames_duplicated"] > 0.05 * info["frames_written"]:
+        lines.append("")
+        lines.append("Many frames were repeated: the camera delivered fewer frames than its "
+                     "nominal rate (often low light with auto exposure). The timeline is still "
+                     "real time.")
+    return "\n".join(lines) + "\n"

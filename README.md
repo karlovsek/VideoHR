@@ -87,6 +87,9 @@ a video file (`mp4`, `avi`, `mov`, `mkv`, `webm`, `wmv`) onto the window. Then:
 - **Start / End** (optional): clip in seconds, `mm:ss` or `hh:mm:ss`, as with `--start/--end`.
 - **Speed**: *Real time* plays the video like a player (it slows down if the computer cannot keep
   up; frames are never skipped). *As fast as possible* gives the same result sooner.
+- **Sound**: plays the video's sound (on by default; *Real time* only). It follows the picture,
+  through pause and jumps, so it stays in sync even when the analysis makes playback slower than
+  real time (the sound then stutters). The voice is analysed whether this is on or off.
 - **Save annotated video**: writes `annotated.mp4` with the overlay on every frame and the
   original audio.
 - **Pause** (button or `P`) and the **position slider** under the video. A jump restarts the
@@ -106,8 +109,9 @@ session report add three channels that the web app and `analyze.py` do not have:
   checks whether the **tracked face is the one speaking** (its jaw movement follows the loudness):
   the panel shows *speaking 180 Hz*, *other speaker* (someone off-screen, e.g. a reporter) or
   *silent*. While the tracked person speaks, pitch and loudness feed the arousal score (weight 15 %).
-  Audio is analysed in memory only. It is saved only with **Save recording**, then muxed into
-  `recording.mp4`. Audio survives video compression much better than the pulse colour does.
+  Audio is analysed in memory only. It is saved only when recording (**Record** or **Save
+  recording**, below), as the sound track of `recording.mp4`. Audio survives video compression
+  much better than the pulse colour does.
 - **Facial expression**: *smile*, *frown*, *brow raise*, *lip press*, *gaze away* or *eyes closed*,
   from the MediaPipe blendshapes. These describe facial movements, **not emotions**, and they do not
   enter the arousal score.
@@ -190,6 +194,42 @@ All timestamps refer to the **source video** (not the start of the clip).
   unchanged from frame to frame, so the pulse colour change is not in the file).
 - The face box colour follows the arousal label; the thin outlines show the forehead/cheek
   regions the pulse is measured from.
+
+**Recording the camera for later analysis.** A webcam session can save the camera video together
+with the microphone sound:
+
+- **● Record** (next to *Start*) records without analysis: no face tracking, overlay or report,
+  so the computer only encodes. The preview shows *REC* and the elapsed time.
+- **Save recording** records during a normal live-analysis session; the report is written as usual.
+
+The status bar shows `● REC 01:23 · 412 MB · 0 dropped` while recording. On *Stop* the folder
+`output/recording_<timestamp>/` (or `webcam_<timestamp>/`) holds `recording.mp4` (video + sound)
+and `recording.json`. The summary dialog then offers **Analyse recording**, which switches to
+*Video file...* mode with the recording selected: press *Start*. Or run
+`python analyze.py --file output/.../recording.mp4`.
+
+**Quality** applies to both:
+
+| Quality | Encoding | Size at 720p30 | Pulse after encoding |
+|---|---|---|---|
+| Lossless | H.264 `-qp 0`, 4:4:4 | ~2 GB/min (synthetic) | kept exactly (r = 1.00) |
+| **Near-lossless** (default) | H.264 CRF 12, intra-only (`-g 1`), 4:2:0 | ~150-200 MB/min (real webcam: 157) | kept (r = 0.997) |
+| Compact | H.264 CRF 26, `ultrafast` | small | mostly lost (r = 0.21) |
+
+*Pulse after encoding*: correlation of a skin patch's mean green with the source in a synthetic
+test with a 0.6-grey-level colour wave (`tests/test_camera.py`). Near-lossless codes every frame on
+its own, so a still face cannot become "skip" blocks, the compression that removes the pulse on
+YouTube. Lossless files are huge and do not play in every player. Compact suits watching only. All
+three encode at 300+ fps at 720p on this laptop, so recording never slows the analysis. Before it
+starts, the app warns if less than ~10 minutes fit on the disk.
+
+The video runs on the **capture clock**: each frame goes to the slot of its capture time. When the
+camera delivers fewer frames than its nominal rate (low light), the last frame is repeated; early
+frames are dropped. The video therefore always lasts as long as the session, and the sound, which is
+stamped on the same clock, stays in sync. `recording.json` lists the start time, length, size,
+quality, camera, microphone, the audio offset, and frames written / repeated / dropped. A few
+repeated frames are normal: webcams often run slightly below their nominal rate (the test
+camera ran at ~28.7 instead of 30 fps).
 
 ### Best sources
 

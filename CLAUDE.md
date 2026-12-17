@@ -92,8 +92,22 @@ unchanged.
 (webcam) or `vhr.filesource.FileSource` (saved video). `FileSource` mirrors `Camera`'s interface
 (`open/start/get_all/stop`, `fps`, `size`, `messages`) but stamps frames with **video time**,
 never drops frames, and adds `pause/resume/seek` (a seek bumps `Frame.generation`, and the worker
-starts a fresh `LiveAnalyzer`). So the worker is source-agnostic. `vhr.live.LiveAnalyzer` handles
+starts a fresh `LiveAnalyzer`). So the worker is source-agnostic. File sessions in real time play
+the sound through `vhr.player.AudioPlayer` (ffmpeg -> sounddevice). It has no clock of its own: the
+output callback plays the samples for `FileSource.clock()`, the video time being shown, so pauses,
+seeks and slow processing keep A/V sync. `vhr.live.LiveAnalyzer` handles
 the irregular timing and `finalize()` writes reports through `pipeline.analyze_signals`.
+
+Camera recording (`vhr.camera.Recorder`, desktop only): **● Record** runs a record-only session
+(`SessionSpec.analyse=False`, `LiveWorker._run_record_only`: no face model, no report). **Save
+recording** records during analysis. `config.REC_QUALITY` holds the ffmpeg presets (in `config` so
+the UI can list them without importing cv2): *Near-lossless* (default)
+is intra-only (`-g 1`) because inter-frame skip blocks erase the pulse, the YouTube problem. Camera
+frames are written by capture time (`write(img, t)`, `frames_to_write`): gaps repeat the last frame
+and early frames are dropped, so the video timeline is wall-clock and the microphone WAV (same
+`perf_counter` clock) muxes in sync via `audio.mux_audio(offset = mic.t_first - rec.t0)`.
+`LiveWorker._finish_recording` always muxes and writes `recording.json`, whether or not a report
+follows. File export (`annotated.mp4`) uses the same Recorder untimed, at *Compact*.
 
 `vhr/magnify.py` is independent of the HR pipeline. It reuses the shared helpers (`video.iter_frames`,
 `video.FFmpegWriter`, `config.safe_name`) and, for `--face-mask` / `--stabilize` / `auto_band`,

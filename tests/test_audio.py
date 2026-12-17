@@ -1,6 +1,11 @@
+import shutil
+import wave
+
 import numpy as np
+import pytest
 
 from vhr import audio
+from vhr.video import probe
 
 SR = audio.SR
 
@@ -65,3 +70,30 @@ def test_speaking_correlation_attributes_speech():
                          for _ in range(20)])
     assert r_own > audio.R_SPEAK > r_other
     assert np.isnan(audio.speaking_correlation(jaw[:10], loud[:10], fs))
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH")
+@pytest.mark.parametrize("offset", [-0.5, 0.0, 0.5])
+def test_mux_audio_aligns_by_offset(tmp_path, offset):
+    """A beep 1.5 s into the WAV lands at 1.5 + offset s in the muxed video."""
+    from vhr.camera import Recorder
+    video = tmp_path / "v.mp4"
+    rec = Recorder(video, 64, 48, 30.0, quality="Near-lossless")
+    for _ in range(120):  # 4 s
+        rec.write(np.full((48, 64, 3), 128, np.uint8), block=True)
+    rec.close()
+    x = np.zeros(5 * audio.SR, np.int16)
+    k = int(1.5 * audio.SR)
+    x[k:k + audio.SR // 10] = (8000 * np.sin(2 * np.pi * 1000 * np.arange(audio.SR // 10)
+                                             / audio.SR)).astype(np.int16)
+    wav = tmp_path / "m.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(audio.SR)
+        w.writeframes(x.tobytes())
+    assert audio.mux_audio(video, wav, offset, duration_s=4.0)
+    y, t0 = audio.load_file_audio(video, 0.0, 5.0).window(0.0, 5.0)
+    onset = t0 + np.argmax(np.abs(y) > 2000 / 32768) / audio.SR
+    assert onset == pytest.approx(1.5 + offset, abs=0.03)
+    assert probe(video).frame_count == 120  # all video frames kept

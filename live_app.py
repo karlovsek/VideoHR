@@ -21,8 +21,11 @@ NOT a lie detector: arousal is physiological activation relative to this session
 from __future__ import annotations
 
 import ctypes
+import datetime
+import json
 import math
 import os
+import shutil
 import sys
 import threading
 import time
@@ -57,6 +60,14 @@ FILE_ENTRY = "Video file..."
 VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".wmv")
 VIDEO_FILTER = f"Videos ({' '.join('*' + e for e in VIDEO_EXTS)});;All files (*)"
 SPEEDS = {"Real time": True, "As fast as possible": False}
+QUALITY_TIPS = {  # keys = vhr.camera.REC_QUALITY
+    "Lossless": "Bit-exact colours, best for later pulse analysis. Very large files "
+                "(~2 GB per minute at 720p); some players cannot play them.",
+    "Near-lossless": "Every frame coded on its own (no skip blocks), so the pulse survives. "
+                     "~200 MB per minute at 720p; plays everywhere. Recommended.",
+    "Compact": "Small files for watching. Static skin areas are compressed away, which also "
+               "removes most of the pulse signal.",
+}
 
 METHOD_TIPS = {
     "POS": "Best choice (default). Most robust to head movement and lighting changes.",
@@ -185,7 +196,11 @@ class SessionSpec:
     end: str | None = None
     realtime: bool = True
     export: bool = False  # file only: save annotated.mp4 with the source audio
+    sound: bool = True  # file only: play the video's sound (real-time playback)
     mic: int | None = None  # camera only: microphone device index (None = no voice analysis)
+    analyse: bool = True  # camera only: False = record only (no face tracking, no report)
+    cam_name: str = ""
+    mic_name: str = ""
 
     @property
     def is_file(self) -> bool:
@@ -218,16 +233,19 @@ class LiveWorker(QThread):
     finished_session = Signal(object)  # dict with out_dir, summary_md, files or None
 
     def __init__(self, spec: SessionSpec, method: str, lock: bool, record: bool, mirror: bool,
-                 out_root: Path):
+                 out_root: Path, quality: str = "Near-lossless"):
         super().__init__()
         self.spec, self.method, self.out_root = spec, method, out_root
         file = spec.is_file
         self.lock, self.record, self.mirror = lock and not file, record and not file, mirror and not file
+        self.quality = quality
         self._stop = threading.Event()
         self._frame_busy = threading.Event()  # UI has not painted the last frame yet
         self.camera = None  # the frame source (vhr.camera.Camera or vhr.filesource.FileSource)
         self.view_size = (DISPLAY_MAX_W, 720)
         self._frame_sent = 0.0
+        self._sound_on = spec.sound
+        self.player = None  # vhr.player.AudioPlayer: file sessions in real time
 
     def stop(self) -> None:
         self._stop.set()
@@ -257,6 +275,11 @@ class LiveWorker(QThread):
         if self.camera is not None and self.spec.is_file:
             self.camera.seek(t)
 
+    def set_sound(self, on: bool) -> None:
+        self._sound_on = on
+        if self.player is not None:
+            self.player.muted = not on
+
     def _make_source(self):
         sp = self.spec
         if sp.is_file:
@@ -266,6 +289,9 @@ class LiveWorker(QThread):
         return Camera(sp.cam_index, *sp.size)
 
     def run(self) -> None:  # noqa: C901 - linear session flow
+        if not self.spec.analyse and not self.spec.is_file:
+            self._run_record_only()
+            return
         import cv2
 
         from vhr import audio as audio_mod
@@ -289,20 +315,12 @@ class LiveWorker(QThread):
                 model["error"] = exc
         loader = threading.Thread(target=load_model, daemon=True)
         loader.start()
-        cam = None
-        try:
-            cam = self._make_source()
-            cam.open()
-        except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
-            loader.join()
+        cam = self._open_source()
+        loader.join()
+        if cam is None:
             if "tracker" in model:
                 model["tracker"].close()
-            if cam is not None:
-                cam.stop()
-            self.failed.emit(str(exc))
-            self.finished_session.emit(None)
             return
-        loader.join()
         if "error" in model:
             cam.stop()
             self.failed.emit(f"Face model could not be loaded: {model['error']}")
@@ -314,9 +332,12 @@ class LiveWorker(QThread):
         seg = _Segment(self.method)
 
         cam.start()
+        started = datetime.datetime.now().isoformat(timespec="seconds")
         if self.record:
             out_dir.mkdir(parents=True, exist_ok=True)
-            cam.start_recording(out_dir / "recording.mp4")
+            cam.start_recording(out_dir / "recording.mp4", self.quality)
+        if file and sp.realtime:
+            self._start_player(cam)
         if file:
             self.source_ready.emit(cam.start_time, cam.end_time)
             self.message.emit(f"{sp.file.name}: {cam.size[0]}x{cam.size[1]}, "
@@ -347,21 +368,15 @@ class LiveWorker(QThread):
                 buf = audio_mod.load_file_audio(sp.file, cam.start_time, cam.end_time)
                 if buf is None:
                     self.message.emit("The video has no audio track - voice is not analysed")
-                else:
-                    audio["buf"] = buf
+                    return
+                audio["buf"] = buf
             threading.Thread(target=load_audio, name="audio-load", daemon=True).start()
             audio_src = "video audio track"
-        elif sp.mic is not None:
-            buf = audio_mod.AudioBuffer()
-            wav = out_dir / "microphone.wav" if self.record else None
-            mic = audio_mod.Microphone(sp.mic, buf, wav)
-            try:
-                mic.start()
-                audio["buf"] = buf
+        else:
+            mic = self._start_mic(out_dir if self.record else None, analyse=True)
+            if mic is not None:
+                audio["buf"] = mic.buffer
                 audio_src = "microphone"
-            except RuntimeError as exc:
-                mic = None
-                self.message.emit(f"{exc} - continuing without voice")
 
         def tick(t_now: float) -> None:
             nonlocal tick_ms
@@ -381,12 +396,16 @@ class LiveWorker(QThread):
                 if discard:
                     export_path.unlink(missing_ok=True)
 
+        rec_failed = False  # a recording error is reported once; the analysis goes on
         try:
             while not self._stop.is_set():
                 frames = cam.get_all(0.5)
                 if cam.error:
                     self.failed.emit(cam.error)
                     break
+                if self.record and cam.recorder.error and not rec_failed:
+                    rec_failed = True
+                    self.failed.emit(f"Recording stopped: {rec.error}")
                 if not frames:
                     if file and cam.done:
                         reached_end = True
@@ -446,11 +465,7 @@ class LiveWorker(QThread):
                 newest = frames[-1]
                 t_now = newest.t - t0
 
-                if self.lock and not locked and t_now >= LOCK_AFTER_S:
-                    cam.request_lock(True)
-                    locked = True
-                while not cam.messages.empty():
-                    self.message.emit(cam.messages.get_nowait())
+                locked = self._camera_upkeep(cam, t_now, locked)
 
                 if not file and t_now - seg.last_tick >= 1.0:
                     tick(t_now)
@@ -480,6 +495,8 @@ class LiveWorker(QThread):
                         stats.update(
                             position_s=t_now, end_s=cam.end_time, video_fps=cam.nominal_fps,
                             speed=(sw[-1][1] - sw[0][1]) / dw_ if dw_ > 0 else 0.0)
+                    elif self.record:
+                        stats["rec"] = self._rec_stats(cam)
                     self.stats_ready.emit(stats)
                     frame_ms_max, max_batch = 0.0, 0
                 max_batch = max(max_batch, len(frames))
@@ -488,6 +505,9 @@ class LiveWorker(QThread):
         finally:
             if mic is not None:
                 mic.stop()
+            if self.player is not None:
+                self.player.stop()
+                self.player = None
             cam.stop()
             tracker.close()
             self.camera = None
@@ -495,6 +515,9 @@ class LiveWorker(QThread):
                 close_writer(discard=False)
             except Exception as exc:  # noqa: BLE001
                 self.failed.emit(f"Annotated video could not be finished: {exc}")
+
+        # ---- recording: sound and recording.json, also when no report follows
+        rec_fin = self._finish_recording(cam, mic, out_dir, started) if self.record else None
 
         # ---- reports
         result = None
@@ -517,15 +540,6 @@ class LiveWorker(QThread):
                     title = None
                 meta["audio_source"] = audio_src if "buf" in audio else "none"
                 summary, md, files = analyzer.finalize(out_dir, meta, title=title)
-                rec = out_dir / "recording.mp4"
-                if self.record and rec.exists():
-                    files["recording"] = rec
-                    wav = out_dir / "microphone.wav"
-                    if mic is not None and mic.t_first is not None and cam.record_t0 is not None:
-                        if audio_mod.mux_audio(rec, wav, mic.t_first - cam.record_t0):
-                            wav.unlink(missing_ok=True)
-                        else:
-                            files["microphone"] = wav
                 if export_path.exists():
                     files["annotated"] = export_path
                 result = {"out_dir": out_dir, "summary_md": md, "files": files}
@@ -533,10 +547,9 @@ class LiveWorker(QThread):
                 self.failed.emit(f"Report could not be written: {exc}")
         else:
             export_path.unlink(missing_ok=True)
-            if out_dir.exists() and not any(out_dir.iterdir()):
-                out_dir.rmdir()
-            self.message.emit("Session shorter than 10 s - no report written")
-        self.finished_session.emit(result)
+            self.message.emit("Session shorter than 10 s - no report written"
+                              + (" (the recording is saved)" if rec_fin else ""))
+        self.finished_session.emit(self._session_result(result, rec_fin, out_dir))
 
     @staticmethod
     def _annotate(img, t_now, m, analyzer, overlay, footer=None, mirror=False):
@@ -552,7 +565,8 @@ class LiveWorker(QThread):
         label = st.label if st else ("Calibrating" if m is not None else "Unreliable")
         return overlay.draw_at(img, t_now, bbox, polys, label, footer)
 
-    def _emit_frame(self, fr, t_now, seg: _Segment) -> None:
+    def _preview(self, fr) -> tuple[np.ndarray, bool]:
+        """The frame scaled to the view and mirrored if asked: a copy, safe to draw on."""
         import cv2
         img = fr.image
         vw, vh = self.view_size
@@ -565,16 +579,225 @@ class LiveWorker(QThread):
         mirror = self.mirror
         if mirror:
             img = cv2.flip(img, 1)
-        m, analyzer = seg.last_m, seg.analyzer
-        footer = capture_hint(m, analyzer.last, file_mode=self.spec.is_file)
-        if footer is None and analyzer.last is None:
-            footer = f"Collecting signal... {max(analyzer.window_s - analyzer.duration, 0):.0f} s"
-        self._annotate(img, t_now, m, analyzer, seg.overlay, footer, mirror)
+        return img, mirror
+
+    def _send(self, img: np.ndarray) -> None:
         h, w = img.shape[:2]
         qimg = QImage(img.data, w, h, img.strides[0], QImage.Format.Format_BGR888).copy()
         self._frame_busy.set()
         self._frame_sent = time.perf_counter()
         self.frame_ready.emit(qimg)
+
+    def _emit_frame(self, fr, t_now, seg: _Segment) -> None:
+        img, mirror = self._preview(fr)
+        m, analyzer = seg.last_m, seg.analyzer
+        footer = capture_hint(m, analyzer.last, file_mode=self.spec.is_file)
+        if footer is None and analyzer.last is None:
+            footer = f"Collecting signal... {max(analyzer.window_s - analyzer.duration, 0):.0f} s"
+        self._annotate(img, t_now, m, analyzer, seg.overlay, footer, mirror)
+        self._send(img)
+
+    # ------------------------------------------------------------------ shared session steps
+    def _open_source(self):
+        """Create and open the frame source; None (after reporting the error) if it fails."""
+        cam = None
+        try:
+            cam = self._make_source()
+            cam.open()
+            return cam
+        except (RuntimeError, ValueError, OSError) as exc:
+            if cam is not None:
+                cam.stop()
+            self.failed.emit(str(exc))
+            self.finished_session.emit(None)
+            return None
+
+    def _camera_upkeep(self, cam, t_now: float, locked: bool) -> bool:
+        """Lock exposure once it has settled and pass on the source's messages. Returns
+        whether the lock was requested."""
+        if self.lock and not locked and t_now >= LOCK_AFTER_S:
+            cam.request_lock(True)
+            locked = True
+        while not cam.messages.empty():
+            self.message.emit(cam.messages.get_nowait())
+        return locked
+
+    def _start_player(self, cam) -> None:
+        """Play the video's sound in sync with the picture (silent if it has none)."""
+        from vhr.player import AudioPlayer
+        player = AudioPlayer(self.spec.file, cam.clock)
+        player.muted = not self._sound_on
+        try:
+            player.start()
+            self.player = player
+        except RuntimeError as exc:
+            self.message.emit(f"{exc} - the video plays without sound")
+
+    # ------------------------------------------------------------------ recording
+    def _start_mic(self, wav_dir: Path | None, analyse: bool):
+        """Open the chosen microphone (None if none is chosen or it fails, with a message).
+        `wav_dir`: also save the sound there as microphone.wav (for the recording).
+        `analyse`: also keep it in memory for the voice channel (`mic.buffer`)."""
+        from vhr import audio as audio_mod
+        sp = self.spec
+        if sp.mic is None:
+            return None
+        wav = wav_dir / "microphone.wav" if wav_dir is not None else None
+        mic = audio_mod.Microphone(sp.mic, audio_mod.AudioBuffer() if analyse else None, wav)
+        try:
+            mic.start()
+        except RuntimeError as exc:
+            if wav is not None:
+                wav.unlink(missing_ok=True)
+            self.message.emit(f"{exc} - continuing without sound")
+            return None
+        return mic
+
+    @staticmethod
+    def _rec_stats(cam) -> dict | None:
+        rec = cam.recorder
+        if rec is None:
+            return None
+        return {"s": rec.duration, "mb": rec.size_mb, "dropped": rec.dropped, "dup": rec.duplicated,
+                "quality": rec.quality}
+
+    def _finish_recording(self, cam, mic, out_dir: Path, started: str):
+        """After the camera and microphone have stopped: add the sound to recording.mp4 and
+        write recording.json. Returns (recording_info, files) or None if nothing was recorded
+        (or finishing failed, reported)."""
+        self.message.emit("Finishing the recording...")
+        try:
+            return self._finish_recording_files(cam, mic, out_dir, started)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"Recording could not be finished: {exc}")
+            return None
+
+    @staticmethod
+    def _session_result(result: dict | None, rec_fin, out_dir: Path) -> dict | None:
+        """The finished-session dict: the report's (or None) plus the recording, if any.
+        Removes the session folder if nothing was saved."""
+        if rec_fin is not None:
+            from vhr.camera import recording_markdown
+            info, rec_files = rec_fin
+            md = recording_markdown(info)
+            if result is None:
+                result = {"out_dir": out_dir, "summary_md": md, "files": {}, "record_only": True}
+            else:
+                result["summary_md"] += "\n" + md
+            result["files"].update(rec_files)
+        if result is None and out_dir.exists() and not any(out_dir.iterdir()):
+            out_dir.rmdir()
+        return result
+
+    def _finish_recording_files(self, cam, mic, out_dir: Path, started: str):
+        from vhr import audio as audio_mod
+        from vhr.camera import recording_info
+        rec = cam.recorder
+        wav = out_dir / "microphone.wav"
+        if rec is None or not rec.path.exists() or rec.written == 0:
+            if rec is not None:
+                rec.path.unlink(missing_ok=True)
+            wav.unlink(missing_ok=True)
+            return None
+        sp = self.spec
+        files = {"recording": rec.path}
+        offset = None
+        if mic is None:
+            sound = ("none (no microphone chosen)" if sp.mic is None
+                     else "none (the microphone could not be opened)")
+        elif mic.t_first is None or rec.t0 is None:
+            sound = "none (the microphone delivered no sound)"
+            wav.unlink(missing_ok=True)
+        else:
+            offset = mic.t_first - rec.t0
+            if audio_mod.mux_audio(rec.path, wav, offset, rec.duration):
+                wav.unlink(missing_ok=True)
+                sound = sp.mic_name or "microphone"
+            else:
+                sound = "microphone.wav, a separate file (it could not be added to the video)"
+                files["microphone"] = wav
+                self.failed.emit("The sound could not be added to the recording; it is saved "
+                                 "as microphone.wav next to it.")
+        info = recording_info(rec, started, sp.cam_name or f"camera {sp.cam_index}", sound, offset)
+        info_path = out_dir / "recording.json"
+        info_path.write_text(json.dumps(info, indent=1), encoding="utf-8")
+        files["recording_info"] = info_path
+        if rec.error:
+            self.failed.emit(f"The recording may be incomplete: {rec.error}")
+        return info, files
+
+    def _run_record_only(self) -> None:
+        """Record the camera (and microphone) without analysis: the CPU goes to encoding."""
+        from vhr.config import run_dir
+        t_begin = time.perf_counter()
+        self.message.emit("Opening camera...")
+        cam = self._open_source()
+        if cam is None:
+            return
+        self.camera = cam
+        out_dir = run_dir(self.out_root, "recording")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        mic = self._start_mic(out_dir, analyse=False)
+        cam.start()
+        started = datetime.datetime.now().isoformat(timespec="seconds")
+        cam.start_recording(out_dir / "recording.mp4", self.quality)
+        self.message.emit(f"Recording {cam.size[0]}x{cam.size[1]}, {self.quality}"
+                          + (", with sound" if mic else ", no sound")
+                          + f" (ready in {time.perf_counter() - t_begin:.1f} s)")
+        t0 = None
+        locked = False
+        last_stats = 0.0
+        try:
+            while not self._stop.is_set():
+                frames = cam.get_all(0.5)
+                if cam.error:
+                    self.failed.emit(cam.error)
+                    break
+                rec = cam.recorder
+                if rec is not None and rec.error:
+                    self.failed.emit(f"Recording stopped: {rec.error}")
+                    break
+                if not frames:
+                    continue
+                newest = frames[-1]
+                if t0 is None:
+                    t0 = frames[0].t
+                t_now = newest.t - t0
+                locked = self._camera_upkeep(cam, t_now, locked)
+                if (not self._frame_busy.is_set()
+                        or time.perf_counter() - self._frame_sent > FRAME_TIMEOUT_S):
+                    img, _ = self._preview(newest)
+                    self._send(_rec_badge(img, rec.duration if rec is not None else t_now))
+                now = time.perf_counter()
+                if now - last_stats >= 0.5:
+                    last_stats = now
+                    self.stats_ready.emit({
+                        "file": False, "cam_fps": cam.fps, "proc_fps": 0.0,
+                        "latency_ms": 1000 * (now - newest.t), "dropped": cam.dropped,
+                        "session_s": t_now, "rec": self._rec_stats(cam)})
+        except Exception as exc:  # noqa: BLE001 - keep the app alive, report the error
+            self.failed.emit(f"Recording error: {exc}")
+        finally:
+            if mic is not None:
+                mic.stop()
+            cam.stop()
+            self.camera = None
+        rec_fin = self._finish_recording(cam, mic, out_dir, started)
+        self.finished_session.emit(self._session_result(None, rec_fin, out_dir))
+
+
+def _rec_badge(img: np.ndarray, seconds: float) -> np.ndarray:
+    """Record-only preview: red dot, elapsed time and a 'no analysis' note (in place)."""
+    import cv2
+    h = img.shape[0]
+    k = max(h / 720, 0.5)
+    cv2.circle(img, (int(28 * k), int(30 * k)), int(10 * k), (40, 40, 230), -1)
+    cv2.putText(img, f"REC {fmt_ts(seconds)}", (int(46 * k), int(40 * k)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9 * k, (255, 255, 255), max(int(2 * k), 1), cv2.LINE_AA)
+    cv2.putText(img, "Recording only - no analysis", (int(18 * k), h - int(18 * k)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6 * k, (220, 220, 220), max(int(1.5 * k), 1),
+                cv2.LINE_AA)
+    return img
 
 
 # =========================================================================== widgets
@@ -864,10 +1087,11 @@ class SidePanel(QFrame):
 
 
 class SummaryDialog(QDialog):
-    def __init__(self, parent, result: dict):
+    def __init__(self, parent, result: dict, on_analyse=None):
+        """on_analyse(path): offered as "Analyse recording" when the session saved one."""
         super().__init__(parent)
-        self.setWindowTitle("Session summary")
-        self.resize(920, 820)
+        self.setWindowTitle("Recording saved" if result.get("record_only") else "Session summary")
+        self.resize(*((640, 380) if result.get("record_only") else (920, 820)))
         lay = QVBoxLayout(self)
         tb = QTextBrowser()
         tb.setMarkdown(result["summary_md"])
@@ -883,6 +1107,15 @@ class SummaryDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         open_btn = bb.addButton("Open folder", QDialogButtonBox.ButtonRole.ActionRole)
         open_btn.clicked.connect(lambda: open_folder(result["out_dir"]))
+        rec = result["files"].get("recording")
+        if rec and Path(rec).exists() and on_analyse is not None:
+            an_btn = bb.addButton("Analyse recording", QDialogButtonBox.ButtonRole.ActionRole)
+            an_btn.setToolTip("Switch to video-file mode with this recording selected")
+
+            def analyse():
+                self.accept()
+                on_analyse(Path(rec))
+            an_btn.clicked.connect(analyse)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
@@ -942,8 +1175,9 @@ class MainWindow(QMainWindow):
         self.mic_box = QComboBox()
         self.mic_box.setMinimumWidth(150)
         self.mic_box.setToolTip("Microphone for the voice channel (pitch, loudness, who is "
-                                "speaking). Audio is analysed in memory only; it is saved only "
-                                "with 'Save recording'. Video files use their own audio track.")
+                                "speaking), and the sound of recordings. Audio is analysed in "
+                                "memory only; it is saved only with Record or 'Save recording'. "
+                                "Video files use their own audio track.")
         self.method_box = QComboBox()
         for i, m in enumerate(METHODS):
             self.method_box.addItem(m.upper())
@@ -960,8 +1194,24 @@ class MainWindow(QMainWindow):
             "image changes when locking, the app switches back to auto automatically.")
         self.mirror_chk = QCheckBox("Mirror")
         self.rec_chk = QCheckBox("Save recording")
-        self.rec_chk.setToolTip("Also save the raw camera video (no overlay). Off: frames are "
-                                "only processed in memory; reports hold numbers only.")
+        self.rec_chk.setToolTip("Also save the raw camera video (no overlay) with the microphone "
+                                "sound, at the chosen quality. Off: frames are only processed in "
+                                "memory; reports hold numbers only.")
+        from vhr.config import DEFAULT_QUALITY, REC_QUALITY  # light: no cv2 before first paint
+        self.quality_box = QComboBox()
+        for i, q in enumerate(REC_QUALITY):
+            self.quality_box.addItem(q)
+            self.quality_box.setItemData(i, QUALITY_TIPS[q], Qt.ItemDataRole.ToolTipRole)
+        self.quality_box.setCurrentText(DEFAULT_QUALITY)
+        self.quality_box.setToolTip("Recording quality (Record, and Save recording). "
+                                    "Near-lossless keeps the pulse signal for later analysis.")
+        self.rec_btn = QPushButton("\u25cf Record")
+        self.rec_btn.setToolTip("Record the camera and microphone without analysis, to analyse "
+                                "the video later (Video file... source)")
+        self.rec_btn.setStyleSheet(
+            "QPushButton{background:#3a2224;color:#ff5a5a;font-weight:600;padding:6px 12px;"
+            "border:1px solid #a8383b;border-radius:4px}"
+            "QPushButton:disabled{background:#2a2d31;color:#6b7380;border-color:#3a3f45}")
         self.settings_btn = QPushButton("Camera settings...")
         self.settings_btn.setEnabled(False)
         self.start_btn = QPushButton("Start")
@@ -973,8 +1223,10 @@ class MainWindow(QMainWindow):
         self._res_label, self._mic_label = labels[1], labels[2]
         for w in (self.lock_chk, self.mirror_chk, self.rec_chk):
             bl.addWidget(w)
+        self._quality_label = _labeled(bl, [("Quality", self.quality_box)])[0]
         bl.addStretch()
         bl.addWidget(self.settings_btn)
+        bl.addWidget(self.rec_btn)
         bl.addWidget(self.start_btn)
         root.addWidget(bar)
 
@@ -1000,6 +1252,10 @@ class MainWindow(QMainWindow):
         self.speed_box.setToolTip("Real time: plays like a video (slower if the computer cannot "
                                   "keep up; no frames are skipped). As fast as possible: for a "
                                   "quick report; the result is the same.")
+        self.sound_chk = QCheckBox("Sound")
+        self.sound_chk.setToolTip("Play the video's sound (real-time playback only; it follows "
+                                  "the picture, so it stutters if the computer cannot keep up). "
+                                  "The voice is analysed either way.")
         self.export_chk = QCheckBox("Save annotated video")
         self.export_chk.setToolTip("Also write annotated.mp4: every frame with the overlay, "
                                    "plus the original audio. Costs some speed.")
@@ -1008,6 +1264,7 @@ class MainWindow(QMainWindow):
         fl.addSpacing(12)
         _labeled(fl, [("Start", self.start_edit), ("End", self.end_edit),
                       ("Speed", self.speed_box)])
+        fl.addWidget(self.sound_chk)
         fl.addWidget(self.export_chk)
         root.addWidget(self.file_bar)
 
@@ -1051,9 +1308,14 @@ class MainWindow(QMainWindow):
         root.addLayout(body, 1)
 
         self.statusBar().setStyleSheet("color:#8a9099")
+        self.rec_lbl = QLabel()
+        self.rec_lbl.setStyleSheet("color:#ff5a5a;font-weight:600;padding:0 8px")
+        self.statusBar().addPermanentWidget(self.rec_lbl)
         self.start_btn.clicked.connect(self.toggle)
+        self.rec_btn.clicked.connect(lambda: self.start(record_only=True))
         self.settings_btn.clicked.connect(lambda: self.worker and self.worker.open_camera_settings())
         self.mirror_chk.toggled.connect(lambda on: self.worker and self.worker.set_mirror(on))
+        self.sound_chk.toggled.connect(lambda on: self.worker and self.worker.set_sound(on))
         self.panel.open_btn.clicked.connect(lambda: self.last_out and open_folder(self.last_out))
         self.cam_box.activated.connect(self._source_chosen)
         quit_act = QAction("Quit", self, shortcut="Ctrl+Q", triggered=self.close)
@@ -1085,8 +1347,12 @@ class MainWindow(QMainWindow):
         self.lock_chk.setChecked(s.value("lock_exposure", False, type=bool))
         self.mirror_chk.setChecked(s.value("mirror", True, type=bool))
         self.rec_chk.setChecked(False)  # privacy: never remembered as on
+        q = s.value("rec_quality", "")
+        if q and self.quality_box.findText(q) >= 0:
+            self.quality_box.setCurrentText(q)
         self.speed_box.setCurrentText(s.value("file_speed", next(iter(SPEEDS))))
         self.export_chk.setChecked(s.value("file_export", False, type=bool))
+        self.sound_chk.setChecked(s.value("file_sound", True, type=bool))
 
     def _save_settings(self) -> None:
         s = self.settings
@@ -1099,7 +1365,9 @@ class MainWindow(QMainWindow):
         s.setValue("mirror", self.mirror_chk.isChecked())
         s.setValue("file_speed", self.speed_box.currentText())
         s.setValue("file_export", self.export_chk.isChecked())
+        s.setValue("file_sound", self.sound_chk.isChecked())
         s.setValue("microphone", self.mic_box.currentText())
+        s.setValue("rec_quality", self.quality_box.currentText())
 
     def refresh_microphones(self) -> None:
         from vhr.audio import list_microphones
@@ -1174,7 +1442,8 @@ class MainWindow(QMainWindow):
     def _update_mode(self) -> None:
         file = self.file_mode
         for w in (self.res_box, self._res_label, self.mic_box, self._mic_label, self.lock_chk,
-                  self.mirror_chk, self.rec_chk, self.settings_btn):
+                  self.mirror_chk, self.rec_chk, self.settings_btn, self.quality_box,
+                  self._quality_label, self.rec_btn):
             w.setVisible(not file)
         self.file_bar.setVisible(file)
         self.play_bar.setVisible(file)
@@ -1184,6 +1453,7 @@ class MainWindow(QMainWindow):
             data = self.cam_box.currentData()
             self.start_btn.setEnabled(self.file_path is not None if file
                                       else data is not None and data >= 0)
+            self.rec_btn.setEnabled(not file and data is not None and data >= 0)
             if file:
                 self.view.clear("Press Start to analyse the video" if self.file_path else
                                 "Choose a video file, or drop one onto the window")
@@ -1244,6 +1514,12 @@ class MainWindow(QMainWindow):
 
     def _on_stats(self, s: dict) -> None:
         self.panel.update_stats(s)
+        r = s.get("rec")
+        if r:
+            self.rec_lbl.setText(f"\u25cf REC {fmt_ts(r['s'])} \u00b7 {r['mb']:.0f} MB \u00b7 "
+                                 f"{r['dropped']} dropped")
+            self.rec_lbl.setToolTip(f"Quality {r['quality']}; {r['dup']} frames repeated to "
+                                    "keep real time (camera delivered fewer frames)")
         if s.get("file") and not self.slider.isSliderDown():
             self.slider.setValue(int(s["position_s"] * 10))
             self.pos_lbl.setText(fmt_ts(s["position_s"]))
@@ -1258,7 +1534,8 @@ class MainWindow(QMainWindow):
 
     def _set_controls(self, running: bool) -> None:
         for w in (self.cam_box, self.res_box, self.mic_box, self.method_box, self.lock_chk,
-                  self.rec_chk, self.file_btn, self.start_edit, self.end_edit, self.speed_box, self.export_chk):
+                  self.rec_chk, self.file_btn, self.start_edit, self.end_edit, self.speed_box,
+                  self.export_chk, self.quality_box, self.rec_btn):
             w.setEnabled(not running)
         self.settings_btn.setEnabled(running)
         self._style_start(not running)
@@ -1279,8 +1556,10 @@ class MainWindow(QMainWindow):
             if idx is None or idx < 0:
                 return None
             mic = self.mic_box.currentData()
+            mic = mic if mic is not None and mic >= 0 else None
             return SessionSpec(cam_index=idx, size=RESOLUTIONS[self.res_box.currentText()],
-                               mic=mic if mic is not None and mic >= 0 else None)
+                               mic=mic, cam_name=self.cam_box.currentText(),
+                               mic_name=self.mic_box.currentText() if mic is not None else "")
         if self.file_path is None:
             if not self.choose_file():
                 return None
@@ -1293,18 +1572,48 @@ class MainWindow(QMainWindow):
             return None
         return SessionSpec(file=self.file_path, start=start, end=end,
                            realtime=SPEEDS[self.speed_box.currentText()],
-                           export=self.export_chk.isChecked())
+                           export=self.export_chk.isChecked(), sound=self.sound_chk.isChecked())
 
-    def start(self) -> None:
+    def _disk_ok(self, spec: SessionSpec) -> bool:
+        """Warn when less than ~10 minutes of recording at the chosen quality fit on the disk."""
+        from vhr.config import rec_mb_per_min
+        q = self.quality_box.currentText()
+        mb_min = rec_mb_per_min(q, *spec.size)
+        probe = Path(OUTPUT_DIR)
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            free_mb = shutil.disk_usage(probe).free / 1e6
+        except OSError:
+            return True
+        minutes = free_mb / mb_min
+        if minutes >= 10:
+            return True
+        ans = QMessageBox.question(
+            self, APP_NAME,
+            f"Only about {minutes:.0f} min of {q} recording fit on the disk "
+            f"({free_mb / 1000:.1f} GB free, about {mb_min:.0f} MB per minute at "
+            f"{spec.size[0]}x{spec.size[1]}).\n\nRecord anyway?")
+        return ans == QMessageBox.StandardButton.Yes
+
+    def start(self, record_only: bool = False) -> None:
+        if record_only and self.file_mode:
+            return
         spec = self._spec()
         if spec is None:
+            return
+        spec.analyse = not record_only
+        record = record_only or (self.rec_chk.isChecked() and not spec.is_file)
+        if record and "--selftest" not in sys.argv and not self._disk_ok(spec):
             return
         self._save_settings()
         self.panel.reset()
         self.panel.set_file_mode(spec.is_file)
+        self.rec_lbl.clear()
         self.view.clear("Opening video..." if spec.is_file else "Starting camera...")
         w = LiveWorker(spec, self.method_box.currentText().lower(), self.lock_chk.isChecked(),
-                       self.rec_chk.isChecked(), self.mirror_chk.isChecked(), Path(OUTPUT_DIR))
+                       record, self.mirror_chk.isChecked(), Path(OUTPUT_DIR),
+                       quality=self.quality_box.currentText())
         dpr = self.view.devicePixelRatioF()
         w.set_view_size(int(self.view.width() * dpr), int(self.view.height() * dpr))
         self.view.resized.connect(w.set_view_size)
@@ -1341,14 +1650,24 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(True)
         self._set_controls(False)
         self._update_mode()
+        self.rec_lbl.clear()
         self.view.clear("Finished. Press Start to analyse again." if self.file_mode
-                        else "Stopped. Press Start for a new session.")
+                        else "Stopped. Press Start for a new session, or Record.")
         if result:
             self.last_out = result["out_dir"]
             self.panel.open_btn.setEnabled(True)
-            self.statusBar().showMessage(f"Report saved to {self.last_out}")
-            SummaryDialog(self, result).exec()
+            what = "Recording" if result.get("record_only") else "Report"
+            self.statusBar().showMessage(f"{what} saved to {self.last_out}")
+            SummaryDialog(self, result, on_analyse=self.analyse_recording).exec()
         self.session_finished.emit(result)
+
+    def analyse_recording(self, path: Path) -> None:
+        """Select a just-saved recording in video-file mode; the user presses Start."""
+        if self.worker is not None:
+            return
+        self.set_file(path)
+        self.statusBar().showMessage(f"Recording selected: {path.name}. Press Start to analyse it.",
+                                     10000)
 
     def closeEvent(self, ev) -> None:
         self._save_settings()
@@ -1492,7 +1811,9 @@ def _selftest(app: QApplication, win: MainWindow, seconds: float, result_path: P
         QTimer.singleShot(200, app.quit)
 
     def begin():
-        win.start()
+        if "--save-recording" in sys.argv:
+            win.rec_chk.setChecked(True)
+        win.start(record_only="--record-only" in sys.argv)
         w = win.worker
         w.failed.connect(lambda m: info["errors"].append(m))
         w.state_ready.connect(lambda st: st and info.update(

@@ -135,9 +135,11 @@ def list_microphones() -> list[tuple[int, str]]:
 
 class Microphone:
     """Captures a microphone into an AudioBuffer stamped with time.perf_counter, the clock of
-    the camera frames. Optionally also writes a 16 kHz mono WAV (for recordings)."""
+    the camera frames. Optionally also writes a 16 kHz mono WAV (for recordings); `buffer`
+    None = WAV only (recording without analysis)."""
 
-    def __init__(self, device: int | None, buffer: AudioBuffer, wav_path: Path | None = None):
+    def __init__(self, device: int | None, buffer: AudioBuffer | None,
+                 wav_path: Path | None = None):
         self.device, self.buffer, self.wav_path = device, buffer, wav_path
         self._stream = None
         self._wav: wave.Wave_write | None = None
@@ -187,7 +189,8 @@ class Microphone:
             x = np.clip(x, -32768, 32767).astype(np.int16)
         if self.t_first is None:
             self.t_first = t_start
-        self.buffer.add(t_start, x)
+        if self.buffer is not None:
+            self.buffer.add(t_start, x)
         if self._wav is not None:
             self._wav.writeframes(np.ascontiguousarray(x, np.int16).tobytes())
 
@@ -204,17 +207,25 @@ class Microphone:
             self._wav = None
 
 
-def mux_audio(video: Path, wav: Path, offset_s: float) -> bool:
+def mux_audio(video: Path, wav: Path, offset_s: float, duration_s: float | None = None) -> bool:
     """Add `wav` as the audio track of `video` (in place). `offset_s` = time of the first audio
-    sample minus time of the first video frame. Returns False if muxing failed."""
+    sample minus time of the first video frame: positive pads the audio's start with silence
+    (real samples, not a stream start time that some players ignore), negative (audio started
+    first) trims it. `duration_s`: length of the video; the sound is cut (or left short) to
+    it, so every video frame is kept (without it, the shorter stream sets the length).
+    Returns False if muxing failed."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None or not video.exists() or not wav.exists():
         return False
     tmp = video.with_name(video.stem + "_av.mp4")
+    trim = ["-ss", f"{-offset_s:.3f}"] if offset_s < 0 else []
+    pad = ["-af", f"adelay={1000 * offset_s:.0f}:all=1"] if offset_s >= 0.0005 else []
+    length = ["-t", f"{duration_s:.3f}"] if duration_s else ["-shortest"]
     proc = subprocess.run(
-        [ffmpeg, "-y", "-loglevel", "error", "-i", str(video), "-itsoffset", f"{offset_s:.3f}",
-         "-i", str(wav), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
-         "-b:a", "96k", "-shortest", "-movflags", "+faststart", str(tmp)],
+        [ffmpeg, "-y", "-loglevel", "error", "-i", str(video), *trim,
+         "-i", str(wav), *pad, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+         "-b:a", "96k",
+         *length, "-movflags", "+faststart", str(tmp)],
         capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0 or not tmp.exists():
         tmp.unlink(missing_ok=True)

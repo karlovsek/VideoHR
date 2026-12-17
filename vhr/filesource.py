@@ -11,6 +11,7 @@ properties, so it can analyse a saved video exactly like a webcam. Differences t
   consumer takes frames.
 - `pause()`, `resume()` and `seek(t)`. Every seek increments `generation`, carried on each
   `Frame`, so the consumer can tell old frames from new ones and restart its analysis.
+- `clock()`: the video time playing right now (real time only), for sound playback.
 
 All VideoCapture calls happen on the producer thread (VideoCapture is not thread-safe).
 """
@@ -59,6 +60,7 @@ class FileSource(threading.Thread):
         self.first = self.last = 0  # frame range [first, last)
         self._idx = 0
         self._eof = False  # the last frame of the range has been queued
+        self._ref: tuple[float, float] | None = None  # (wall time, video time) of the last frame
 
     # ------------------------------------------------------------------ lifecycle
     def open(self) -> None:
@@ -112,6 +114,7 @@ class FileSource(threading.Thread):
                 with self._cv:
                     self.generation += 1
                     self._eof = False
+                    self._ref = None
                     self._q.clear()
             if pending is None:
                 if self._idx >= self.last:
@@ -140,6 +143,7 @@ class FileSource(threading.Thread):
                 pending = None
                 self._idx += 1
                 self._stamps.append(time.perf_counter())
+                self._ref = (self._stamps[-1], t)
                 if self._idx >= self.last:
                     self._eof = True
                 self._cv.notify_all()
@@ -174,6 +178,21 @@ class FileSource(threading.Thread):
         """End of the range reached and every frame handed to the consumer."""
         with self._cv:
             return self._eof and not self._q and self._seek_to is None
+
+    def clock(self) -> float | None:
+        """Video time being played now: the last released frame's time plus the time since,
+        at most two frames ahead (so it stops when playback stalls). None when not playing
+        in real time (paused, finished, seeking, or 'as fast as possible')."""
+        if not self.realtime:
+            return None
+        with self._cv:
+            ref = self._ref
+            if ref is None or self._paused or self._seek_to is not None:
+                return None
+            dt = time.perf_counter() - ref[0]
+            if self._eof and dt > 2 / self.nominal_fps:
+                return None
+        return ref[1] + min(dt, 2 / self.nominal_fps)
 
     @property
     def fps(self) -> float:

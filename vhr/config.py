@@ -23,6 +23,28 @@ else:
 
 METHODS = ("pos", "chrom", "green")
 
+# Camera recordings (desktop app, vhr.camera.Recorder): ffmpeg video settings per quality.
+# Inter-frame H.264 at a moderate CRF sends "skip" blocks in a static shot, which also erase the
+# sub-grey-level colour change of the pulse (docs/RESEARCH.md §5); intra-only and lossless keep it.
+REC_QUALITY = {
+    # bit-exact up to the RGB -> YUV 4:4:4 rounding; large, and some players cannot play it
+    "Lossless": ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv444p"],
+    # intra-only (-g 1): every frame is coded on its own, so no skip blocks; plays everywhere
+    "Near-lossless": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-g", "1",
+                      "-pix_fmt", "yuv420p"],
+    # small files for watching; the pulse colour change is mostly compressed away
+    "Compact": ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p"],
+}
+DEFAULT_QUALITY = "Near-lossless"
+# Rough file size at 1280x720, 30 fps (MB per minute), for the free-space check. Measured on
+# noisy synthetic frames (README); a real scene with more detail or motion can need more.
+REC_MB_PER_MIN_720P = {"Lossless": 2000.0, "Near-lossless": 220.0, "Compact": 30.0}
+
+
+def rec_mb_per_min(quality: str, w: int, h: int, fps: float = 30.0) -> float:
+    """Estimated recording size (MB/min) for a frame size and rate."""
+    return REC_MB_PER_MIN_720P[quality] * (w * h) / (1280 * 720) * fps / 30.0
+
 
 def safe_name(text: str, limit: int = 40) -> str:
     """File-system-safe short name derived from a title or file stem."""
