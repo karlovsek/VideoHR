@@ -13,3 +13,6 @@ dist/
 
 # third-party reference media (MIT EVM SIGGRAPH 2012 presentation)
 vidmagSIGGRAPH2012/
+
+# Windows shortcut with machine-specific absolute paths (VideoHR Live.lnk)
+*.lnk
