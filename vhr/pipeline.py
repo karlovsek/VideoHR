@@ -14,7 +14,7 @@ from . import hrv as hrv_mod
 from . import report, rppg, stress
 from .config import AnalysisConfig, run_dir
 from .render import render_video
-from .video import frame_range, iter_frames, probe, resize_to_width
+from .video import frame_range, identical_fraction, iter_frames, probe, resize_to_width
 
 ProgressCB = Callable[[float, str], None]
 
@@ -76,16 +76,19 @@ class SignalResult:
     rmssd_trusted: np.ndarray
     blink_rate: np.ndarray
     blink_onsets: np.ndarray
+    reasons: list[str] = field(default_factory=list)  # per-second limiting factor ("OK" if reliable)
 
 
 def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pose: np.ndarray,
                     fps: float, method: str = "pos", min_hz: float = 0.7, max_hz: float = 3.5,
                     window_s: float = 10.0, step_s: float = 1.0,
-                    blinks: bool = True) -> SignalResult:
+                    blinks: bool = True, static: np.ndarray | None = None) -> SignalResult:
     """Per-frame measurements on a uniform time grid -> HR, HRV, blinks, confidence, arousal.
 
     rgb (N, R, 3) mean skin colour per ROI (NaN = not measured), face_on (N,) bool,
-    blink (N,) blendshape score, pose (N, 5). Shared by file analysis and live sessions.
+    blink (N,) blendshape score, pose (N, 5). static (N,) optional share of bit-identical skin-ROI
+    pixels vs the previous frame (video.identical_fraction; None for camera input, which is not
+    inter-frame compressed). Shared by file analysis and live sessions.
     """
     n, R = rgb.shape[:2]
     valid = np.all(np.isfinite(rgb), axis=2)  # (n, R)
@@ -108,7 +111,11 @@ def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pos
     motion_s = _window_mean(motion_f, fps, t, 2.0)
     face_ratio = _window_mean(face_on.astype(float), fps, t, window_s)
 
-    conf = stress.confidence(hr.snr, face_ratio, motion_win, hr.roi_bpm, hr.bpm)
+    comps = stress.confidence_components(hr.snr, face_ratio, motion_win, hr.roi_bpm, hr.bpm)
+    conf = stress.confidence(hr.snr, face_ratio, motion_win, hr.roi_bpm, hr.bpm, comps)
+    static_s = (_window_mean(static, fps, t, window_s) if static is not None
+                else np.full(len(t), np.nan))
+    reasons = stress.limiting_factor(comps, conf, static_s if static is not None else None)
     rmssd_trusted = np.where(conf >= stress.RELIABLE_CONF, hv.rmssd, np.nan)
     aro = stress.arousal(hr.bpm, conf, rmssd_trusted, brate if blinks else None, motion_s)
 
@@ -118,6 +125,7 @@ def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pos
         "confidence": conf, "arousal": aro.score, "label": aro.labels,
         "rmssd_ms": hv.rmssd, "sdnn_ms": hv.sdnn, "blink_rate": brate,
         "motion": motion_s, "face_ratio": face_ratio,
+        **comps, "static_frac": static_s, "limiting_factor": reasons,
     }
     for r, name in enumerate(face_mod.ROI_NAMES):
         series[f"bpm_{name}"] = hr.roi_bpm[:, r]
@@ -125,7 +133,7 @@ def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pos
     for k_, z in aro.components.items():
         series[f"z_{k_}"] = z
     return SignalResult(series=series, hr=hr, conf=conf, arousal=aro, rmssd_trusted=rmssd_trusted,
-                        blink_rate=brate, blink_onsets=onsets)
+                        blink_rate=brate, blink_onsets=onsets, reasons=reasons)
 
 
 def write_reports(out_dir: Path, meta: dict, sig: SignalResult, time_offset_s: float,
@@ -137,7 +145,7 @@ def write_reports(out_dir: Path, meta: dict, sig: SignalResult, time_offset_s: f
     summary = report.build_summary(meta, {
         "time_s": series["time_s"], "bpm": sig.hr.bpm, "confidence": sig.conf,
         "arousal": sig.arousal.score, "label": sig.arousal.labels, "rmssd": sig.rmssd_trusted,
-        "blink_rate": sig.blink_rate})
+        "blink_rate": sig.blink_rate, "reasons": sig.reasons})
     files = {"json": out_dir / "summary.json", "csv": out_dir / "timeseries.csv",
              "png": out_dir / "timeline.png", "md": out_dir / "summary.md"}
     report.write_json(files["json"], summary)
@@ -186,9 +194,12 @@ def run(cfg: AnalysisConfig, progress: ProgressCB | None = None) -> RunResult:
     face_on = np.zeros(n, bool)
     blink = np.full(n, np.nan)
     pose = np.full((n, 5), np.nan)
+    static = np.full(n, np.nan)  # share of skin-ROI pixels identical to the previous frame
+    roi_split = np.cumsum([len(v) for v in face_mod.ROIS.values()])[:-1]
 
     report_p(P_ANALYZE, 0, "Loading face model")
     read = 0
+    prev_g = None
     with face_mod.FaceTracker(blinks=cfg.blinks) as tracker:
         for idx, frame in iter_frames(meta, first, last):
             k = idx - first
@@ -197,6 +208,10 @@ def run(cfg: AnalysisConfig, progress: ProgressCB | None = None) -> RunResult:
             if m is not None:
                 rgb[k], bbox[k], polys[k], blink[k], pose[k] = m.rgb, m.bbox, m.polys, m.blink, m.pose
                 face_on[k] = True
+            g = frame[:, :, 1]  # one channel suffices: skip blocks repeat all of them exactly
+            if m is not None and prev_g is not None and prev_g.shape == g.shape:
+                static[k] = identical_fraction(prev_g, g, np.split(m.polys, roi_split))
+            prev_g = g.copy()
             read = k + 1
             if k % 15 == 0:
                 el = time.perf_counter() - t0
@@ -204,7 +219,8 @@ def run(cfg: AnalysisConfig, progress: ProgressCB | None = None) -> RunResult:
                          f"({k / fps / max(el, 1e-6):.1f}x real-time)")
     if read < n:  # container shorter than reported
         n = read
-        rgb, bbox, polys, face_on, blink, pose = (a[:n] for a in (rgb, bbox, polys, face_on, blink, pose))
+        rgb, bbox, polys, face_on, blink, pose, static = (
+            a[:n] for a in (rgb, bbox, polys, face_on, blink, pose, static))
         last = first + n
     if face_on.mean() < 0.05:
         raise RuntimeError("No face found in the selected clip (detected in "
@@ -214,7 +230,7 @@ def run(cfg: AnalysisConfig, progress: ProgressCB | None = None) -> RunResult:
     # ---------------------------------------------------------------- signal processing
     report_p(P_SIGNAL, 0, "Extracting pulse signal, HRV, blinks, scores")
     sig = analyze_signals(rgb, face_on, blink, pose, fps, cfg.method, cfg.min_hz, cfg.max_hz,
-                          cfg.window_s, cfg.step_s, cfg.blinks)
+                          cfg.window_s, cfg.step_s, cfg.blinks, static)
     hr, conf, aro = sig.hr, sig.conf, sig.arousal
     start_s = first / fps
 
@@ -223,7 +239,7 @@ def run(cfg: AnalysisConfig, progress: ProgressCB | None = None) -> RunResult:
     if cfg.render_video:
         report_p(P_RENDER, 0, "Rendering annotated video")
         data = {"t": hr.t, "bpm": hr.bpm, "conf": conf, "arousal": aro.score, "labels": aro.labels,
-                "bbox": bbox, "polys": polys, "face": face_on}
+                "reasons": sig.reasons, "bbox": bbox, "polys": polys, "face": face_on}
         files["video"] = render_video(
             meta, first, last, data, out_dir / "annotated.mp4", cfg.output_width,
             progress_cb=lambda f: report_p(P_RENDER, f, f"Rendering annotated video {f * 100:.0f}%"))

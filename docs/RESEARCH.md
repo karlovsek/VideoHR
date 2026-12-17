@@ -126,8 +126,19 @@ q_snr    = sigmoid(SNR_dB + 3)                  # spectral peak quality
 q_face   = fraction of frames with a face in the 10 s window
 q_motion = 1 / (1 + motion^2)                   # motion 1.0 ~ 0.5 face-widths/s or 40 deg/s
 q_agree  = exp(-(median|BPM_roi - BPM| / 6)^2)  # forehead/cheeks agree?
-Confidence = 100 * q_face * q_snr^0.5 * q_motion^0.25 * q_agree
+raw        = 100 * q_face * q_snr^0.5 * q_motion^0.25 * q_agree   # 0 where there is no BPM
+Confidence = centred 5 s rolling mean of raw                     # 0 where there is no BPM
 ```
+
+**Smoothing.** The raw value flickered (e.g. 80 -> 0 -> 80 from one second to the next) because
+`q_agree` is steep: one second where a single ROI locks onto a different noise peak is enough to
+zero it. A centred 5 s rolling mean (`stress.CONF_SMOOTH_S`) removes these single-second dips.
+It also *lowers* the null false-positive rate: on 12 noise-only seeds (240 s each) the share of
+seconds >= 40 % fell from 4.7 % (mean; worst seed 8.3 %) to 1.7 % (worst 5.0 %), so no constant
+had to be tightened. The price is fewer reliable seconds on real footage where good stretches
+are short: Obama 6:00-7:00 47.5 -> 47.5 %, Obama 10:00-11:00 23.7 -> 18.6 %, Trump 0:30-1:30
+33.3 -> 26.7 %. Loosening the agreement scale to 7-8 BPM would win back 3-7 points, but pushed
+the worst null seed to 7-8 %, so it stays at 6 BPM.
 
 **Calibration.** Absolute SNR values on YouTube footage are much lower than on uncompressed lab
 video, so the constants were calibrated against a *null distribution*: noise-only RGB traces
@@ -140,6 +151,25 @@ videos (ideally with a contact pulse reference).
 
 Values below **40 %** are treated as **unreliable**: the BPM is drawn in grey, excluded from the
 summary statistics and from jump detection, and the arousal label reads "Unreliable".
+
+### Limiting factor (why confidence is low)
+
+For every unreliable second `stress.limiting_factor` names the weakest term, compared in the
+form it enters the product (`q_face`, `sqrt(q_snr)`, `q_motion^0.25`, `q_agree`):
+*No face*, *Weak pulse signal*, *Head motion* or *Regions disagree*. If the weakest term is SNR
+or agreement and the scene is static (`static_frac > 0.70`), the label becomes
+*Static scene (video compression)*. Reliable seconds read *OK*.
+
+`static_frac` is the 10 s window mean of the per-frame share of skin-ROI pixels (forehead and
+cheek polygons, green channel, full resolution, fixed positions) that are bit-identical to the
+previous frame (`video.identical_fraction`). It is only computed for video files; camera frames
+are not inter-frame compressed. Measured 10 s values: Obama 6:00-7:00 (still, eyes closed)
+0.76-0.86; Obama 10:00-11:00 (talking) 0.34-0.63; Trump 0:30-1:30 0.42-0.64. The threshold
+0.70 sits between them; the margin rests on three clips only. The face *box* separated the cases
+worse (median 0.63 vs 0.24 / 0.53), because eyes, hair and the box edges keep being refreshed.
+
+The summary reports the share of unreliable seconds per reason and a one-line hint for the
+dominant one; the overlay shows the reason under the arousal bar.
 
 ### Arousal (0-100, 50 = subject's baseline)
 
@@ -169,6 +199,19 @@ this person usually is in this clip?" - it is not comparable across people or vi
 - Single face: the tracker follows one face; cuts between speakers corrupt the signal (confidence
   drops via ROI disagreement and missing-face penalties, but not always).
 - Heavy compression, beauty filters and make-up flatten the pulse.
+- **Compression in static scenes.** In a still shot H.264 sends "skip" blocks that repeat the
+  previous frame exactly, and the sub-grey-level pulse colour change is not transmitted. On
+  Obama 6:00-7:00 (720p, 1.36 Mbps, face 219 px wide, found in 100 % of frames, almost no head
+  motion, eyes closed throughout, no speech) the face pixels change by ~0.9 grey levels per frame
+  (~5 in the talking segment at 10:00), and a median 92 % of forehead pixels are bit-identical to
+  the previous frame (66-68 % in the talking segment and the Trump clip). The 60 s pulse
+  spectrum is flat (top peak 3 % of band power), forehead/cheek coherence is ~0.10, and the ROIs
+  follow different noise peaks (only 9-17 % of the disagreements are 2x harmonics). Averaging the
+  whole skin mask (-2.6 dB) and dropping skip-repeated frames did not help: the information is
+  not in the file, so low confidence is the correct result. A live camera does not have this
+  problem: its frames are uncompressed or intra-coded, so a still face is an *advantage* there.
+  Camera advice: lock auto-exposure and white balance where possible, steady even light, and
+  avoid strong MJPEG compression at high resolutions.
 - Speech and laughter move the cheeks and modulate light on the skin.
 - HRV from rPPG on 30 fps compressed video has ~33 ms timing quantisation and frequent missed
   beats; treat RMSSD as soft evidence only (it is only used where confidence >= 40 %). Observed

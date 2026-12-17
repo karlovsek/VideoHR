@@ -24,6 +24,9 @@ COL = {  # BGR
 }
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
+# Short overlay wording for stress.limiting_factor labels.
+SHORT_REASON = {"Static scene (video compression)": "static scene (compression)"}
+
 
 def _interp(series: np.ndarray, t_axis: np.ndarray, t: float) -> float:
     m = np.isfinite(series)
@@ -39,8 +42,9 @@ def _text(img, txt, org, scale, color, thick=1):
 
 class Overlay:
     def __init__(self, data: dict, fps: float, first: int):
-        """`data` holds per-second arrays (t, bpm, conf, arousal, labels) and per-frame
-        arrays (bbox, polys, face) indexed from `first`."""
+        """`data` holds per-second arrays (t, bpm, conf, arousal, labels, optional reasons =
+        stress.limiting_factor per second) and per-frame arrays (bbox, polys, face) indexed
+        from `first`."""
         self.d = data
         self.fps = fps
         self.first = first
@@ -108,7 +112,7 @@ class Overlay:
             self._bbox_s = None
 
         # ---- info panel (top-left)
-        pw, ph = int(330 * u), int(190 * u)
+        pw, ph = int(330 * u), int(208 * u)
         margin = int(12 * u)
         if self._corner is None:
             self._corner = self._pick_corner(w, h, pw, ph, margin)
@@ -145,6 +149,10 @@ class Overlay:
         mid = (ax0 + ax1) // 2
         cv2.line(frame, (mid, cy - int(3 * u)), (mid, cy + int(11 * u)), COL["text"], 1)
         cy += int(18 * u)
+        if not reliable:
+            _text(frame, self._reason_text(t), (x + int(10 * u), cy + int(8 * u)), 0.42 * u,
+                  COL["dim"])
+        cy += int(18 * u)
 
         # sparkline: last 30 s of BPM
         sx0, sx1 = x + int(10 * u), x + pw - int(10 * u)
@@ -165,6 +173,16 @@ class Overlay:
         if footer:
             _text(frame, footer, (int(10 * u), h - int(10 * u)), 0.45 * u, COL["dim"])
         return frame
+
+
+    def _reason_text(self, t: float) -> str:
+        reasons = self.d.get("reasons")
+        if reasons is not None and len(reasons):
+            i = int(np.clip(np.searchsorted(self.d["t"], t, side="right") - 1, 0, len(reasons) - 1))
+            r = reasons[i]
+            if r and r != "OK":
+                return "Low confidence: " + SHORT_REASON.get(r, r[0].lower() + r[1:])
+        return "Low confidence - do not interpret"
 
 
 def render_video(meta: VideoMeta, first: int, last: int, data: dict, out_path: Path,

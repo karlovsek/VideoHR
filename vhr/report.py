@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .stress import RELIABLE_CONF
+from .stress import REASON_HINTS, RELIABLE_CONF
 
 
 def fmt_ts(seconds: float) -> str:
@@ -65,6 +65,7 @@ def build_summary(meta: dict, series: dict) -> dict:
     n = max(len(labels), 1)
     shares = {k: round(100 * sum(1 for l in labels if l == k) / n, 1)
               for k in ("Calm", "Elevated", "High", "Unreliable")}
+    reasons_pct, dominant = unreliable_reasons(series.get("reasons"))
     peak_i = int(np.nanargmax(np.where(rel, aro, np.nan))) if rel.any() else None
 
     return {
@@ -79,6 +80,9 @@ def build_summary(meta: dict, series: dict) -> dict:
             "time_s": _f(t_abs[peak_i]), "timestamp": fmt_ts(t_abs[peak_i]),
             "score": _f(aro[peak_i]), "bpm": _f(bpm[peak_i])},
         "label_share_pct": shares,
+        "unreliable_reasons_pct": reasons_pct,
+        "unreliable_main_reason": dominant,
+        "unreliable_hint": REASON_HINTS.get(dominant) if dominant else None,
         "rmssd_median_ms": _f(np.nanmedian(series["rmssd"][rel]))
         if rel.any() and np.isfinite(series["rmssd"][rel]).any() else None,
         "blink_rate_median_per_min": _f(np.nanmedian(series["blink_rate"]))
@@ -87,6 +91,17 @@ def build_summary(meta: dict, series: dict) -> dict:
         "disclaimer": ("Arousal is a relative physiological activation estimate from camera-based "
                        "pulse. It does not detect lies or specific emotions."),
     }
+
+
+def unreliable_reasons(reasons: list[str] | None) -> tuple[dict[str, float], str | None]:
+    """Share (% of unreliable seconds) per limiting factor, largest first, and the dominant one."""
+    bad = [r for r in (reasons or []) if r != "OK"]
+    if not bad:
+        return {}, None
+    names, counts = np.unique(bad, return_counts=True)
+    order = np.argsort(-counts, kind="stable")
+    pct = {str(names[i]): round(100.0 * int(counts[i]) / len(bad), 1) for i in order}
+    return pct, str(names[order[0]])
 
 
 def write_csv(path: Path, series: dict) -> None:
@@ -132,6 +147,11 @@ def summary_markdown(s: dict) -> str:
         lines.append(f"- **Peak arousal:** {p['score']:g} at {p['timestamp']} (HR {v(p['bpm'])})")
     lines.append(f"- **HRV (RMSSD, median):** {v(s['rmssd_median_ms'], ' ms')} - "
                  f"**blink rate:** {v(s['blink_rate_median_per_min'], ' /min')}")
+    if s.get("unreliable_reasons_pct"):
+        lines.append("- **Why confidence was low** (share of unreliable seconds): "
+                     + ", ".join(f"{k} {p:g} %" for k, p in s["unreliable_reasons_pct"].items()))
+        if s.get("unreliable_hint"):
+            lines.append(f"  - Mostly *{s['unreliable_main_reason']}*: {s['unreliable_hint']}.")
     lines += ["", "### Largest pulse changes (5 s span, reliable segments)", ""]
     if s["largest_jumps"]:
         lines += ["| Time | From -> To (BPM) | Delta | Confidence |", "|---|---|---|---|"]

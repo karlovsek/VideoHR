@@ -154,8 +154,8 @@ Each run creates `output/<video-name>_<timestamp>/`:
 | File | Content |
 |---|---|
 | `annotated.mp4` | H.264 video with overlay and original audio (plays in browsers) |
-| `summary.md` / `summary.json` | mean/min/max BPM, confidence, arousal distribution, peak arousal, top 5 pulse jumps with timestamps |
-| `timeseries.csv` | one row per second: BPM, raw BPM, SNR, confidence, arousal + label, RMSSD, SDNN, blink rate, motion, per-ROI BPM/SNR, arousal components |
+| `summary.md` / `summary.json` | mean/min/max BPM, confidence, arousal distribution, peak arousal, top 5 pulse jumps with timestamps, why confidence was low (share of unreliable seconds per reason) |
+| `timeseries.csv` | one row per second: BPM, raw BPM, SNR, confidence and its four terms (`q_face`, `q_snr`, `q_motion`, `q_agree`), `static_frac`, `limiting_factor`, arousal + label, RMSSD, SDNN, blink rate, motion, per-ROI BPM/SNR, arousal components |
 | `timeline.png` | BPM (reliable parts highlighted), confidence and arousal over time |
 
 All timestamps refer to the **source video** (not the start of the clip).
@@ -166,8 +166,25 @@ All timestamps refer to the **source video** (not the start of the clip).
 - **Conf**: green >= 60 %, amber 40-60 %, red < 40 %.
 - **Arousal**: 50 = the person's typical level in this clip. *Calm* < 55, *Elevated* 55-70,
   *High* >= 70, *Unreliable* when confidence < 40 % (the score is then pulled toward 50).
+- When confidence is low, a grey line under the arousal bar names the main reason: *no face*,
+  *head motion*, *weak pulse signal*, *regions disagree* (forehead and cheeks give different
+  heart rates) or *static scene (compression)* (the video encoder repeated the skin pixels
+  unchanged from frame to frame, so the pulse colour change is not in the file).
 - The face box colour follows the arousal label; the thin outlines show the forehead/cheek
   regions the pulse is measured from.
+
+### Best sources
+
+1. **Live camera feed** (`live_app.py`): frames are not inter-frame compressed, so even a perfectly
+   still face keeps its pulse signal; stillness then helps. Lock auto-exposure and white balance
+   if the camera allows it, use steady, even light, and avoid strong MJPEG compression at high
+   resolutions.
+2. **High-bitrate video files** (original recordings, not re-encoded).
+3. **YouTube and other streamed video** works only partly. While people talk or move, the encoder
+   sends more data and roughly 20-50 % of seconds are reliable in our tests. In static shots
+   (subject sitting still, eyes closed), at low bitrates and with beauty filters or heavy
+   make-up, the pulse is compressed away: the outputs then report *Static scene (video
+   compression)* and low confidence is the correct result.
 
 ## How it works (short)
 
@@ -192,7 +209,7 @@ as designed, and that noise-only input is almost never classified as reliable.
 ## Limitations
 
 - Accuracy has **not been validated against a contact pulse reference**. On compressed YouTube
-  footage typically 30-70 % of seconds reach the reliability threshold; treat the rest as unknown.
+  footage typically 20-70 % of seconds reach the reliability threshold; treat the rest as unknown.
 - One subject at a time; camera cuts and speaker changes reset tracking and lower confidence.
 - Heavy compression, beauty filters, make-up, strong stage lighting, talking and laughing all
   degrade the signal. Small faces (< ~80 px wide) give weak signals and unreliable blink counts.

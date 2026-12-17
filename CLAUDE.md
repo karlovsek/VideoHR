@@ -60,7 +60,11 @@ raised as `ValueError` / `FileNotFoundError` / `RuntimeError`, and both front en
    - `rppg.estimate_hr` uses a sliding spectral window (`window_s`, one estimate every `step_s` = 1 s)
      and fuses ROIs weighted by SNR. It returns `HRTrack` (t, bpm, bpm_raw, snr, roi_bpm/roi_snr, fused pulse).
    - `hrv` covers peak detection → IBIs → rolling RMSSD/SDNN, plus blink onset detection and blink rate.
-   - `stress.confidence` combines SNR, face visibility, head motion and ROI agreement.
+   - `stress.confidence` combines SNR, face visibility, head motion and ROI agreement
+     (`confidence_components`), then takes a centred 5 s rolling mean. `stress.limiting_factor`
+     names the weakest term per unreliable second; it is relabelled "Static scene (video
+     compression)" when `static_frac` (share of skin-ROI pixels bit-identical to the previous
+     frame, `video.identical_fraction`, file input only) is high.
      `stress.arousal` builds robust z-scores relative to the clip's own baseline and pulls toward 50
      when confidence is below `RELIABLE_CONF`. RMSSD only counts where confidence is reliable.
 3. **Output**: `render.render_video` does a second decode of the clip, draws the overlay (interpolating

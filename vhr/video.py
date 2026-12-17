@@ -83,6 +83,35 @@ def resize_to_width(frame: np.ndarray, width: int | None) -> tuple[np.ndarray, f
     return cv2.resize(frame, (width, int(round(h * scale))), interpolation=cv2.INTER_AREA), scale
 
 
+def identical_fraction(prev: np.ndarray, cur: np.ndarray, polygons: list[np.ndarray]) -> float:
+    """Share of pixels inside `polygons` (each (k, 2), normalized x, y) that are bit-identical
+    between two consecutive decoded frames (same shape, any channel count; fixed positions).
+
+    In a static shot an inter-frame codec (H.264) sends "skip" blocks that repeat the previous
+    frame exactly, which also removes the sub-grey-level colour change of the pulse. Values
+    near 1 on the skin ROIs therefore flag footage where the pulse was likely compressed away.
+    NaN if the polygons cover no pixel.
+    """
+    h, w = cur.shape[:2]
+    pts = [np.round(np.asarray(p, float) * (w, h)).astype(np.int32) for p in polygons]
+    if not pts:
+        return float("nan")
+    allp = np.concatenate(pts)
+    x0, y0 = np.clip(allp.min(0), 0, [w, h])
+    x1, y1 = np.clip(allp.max(0) + 1, 0, [w, h])
+    if x1 <= x0 or y1 <= y0:
+        return float("nan")
+    mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.fillPoly(mask, [p - (x0, y0) for p in pts], 1)
+    sel = mask > 0
+    if not sel.any():
+        return float("nan")
+    same = prev[y0:y1, x0:x1] == cur[y0:y1, x0:x1]
+    if same.ndim == 3:
+        same = same.all(axis=2)
+    return float(same[sel].mean())
+
+
 def audio_args(src: str | Path, start_s: float, dur_s: float) -> list[str]:
     """ffmpeg arguments that add the audio of `src` [start_s, start_s + dur_s) as a second
     input to a video arriving as input 0 (none if the source has no audio track)."""
