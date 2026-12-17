@@ -1,0 +1,8 @@
+# Python 3.11 recommended (MediaPipe has no wheels for 3.14 yet)
+mediapipe>=0.10.14
+numpy>=1.26
+scipy>=1.11
+yt-dlp>=2024.10.0
+gradio>=4.44
+matplotlib>=3.8
+pytest>=8.0

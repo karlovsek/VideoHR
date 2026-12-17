@@ -1,0 +1,173 @@
+# VideoHR - camera-based heart rate & physiological arousal
+
+VideoHR takes a **YouTube URL** or a **local video** and estimates, from the face alone:
+
+- **Heart rate (BPM)** via remote photoplethysmography (rPPG: tiny skin-colour changes per heartbeat)
+- **Confidence (0-100 %)**: how much the measurement can be trusted right now
+- **Arousal index (0-100)**: physiological activation relative to the person's own baseline in the clip
+  (heart rate, HRV, pulse jumps, blink rate, head motion)
+
+It writes an **annotated video** (face box, BPM, confidence, arousal bar, 30 s pulse sparkline,
+original audio) and a **summary** (mean/min/max BPM, largest pulse jumps with timestamps).
+
+> **This is not a lie detector.** No physiological signal reliably indicates deception; arousal
+> rises with stress, anger, excitement, speaking or simply being accused. See
+> [docs/RESEARCH.md](docs/RESEARCH.md) for the reasoning, tool comparison and all score formulas.
+
+Everything runs locally on the CPU (no NVIDIA GPU needed). On an Intel Core Ultra 7 155H a
+720p video is processed at **~1.1-1.3x real-time** including rendering of the annotated video.
+
+## Installation (Windows)
+
+Requirements: **Python 3.11** (MediaPipe has no wheels for 3.14 yet; 3.12 also works) and **ffmpeg**.
+
+```powershell
+# 1. ffmpeg (needed by yt-dlp to merge YouTube streams and to encode the output video)
+winget install Gyan.FFmpeg          # then open a new terminal; check with: ffmpeg -version
+
+# 2. virtual environment + dependencies
+cd C:\Users\<you>\Documents\VideoHR
+py -3.11 -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+The two small model files (MediaPipe FaceLandmarker ~3.7 MB, OpenCV YuNet ~0.2 MB) are downloaded
+automatically into `models/` on the first run.
+
+## Usage
+
+### Web UI
+
+```powershell
+python app.py              # opens http://127.0.0.1:7860
+```
+
+Paste a YouTube URL **or** upload a file, optionally set start/end (`90`, `1:30`, `1:02:03`), choose
+the rPPG method and analysis width, then press **Analyze**. You get the annotated video, the summary,
+a timeline plot and downloadable JSON/CSV/Markdown files.
+
+### Command line
+
+```powershell
+python analyze.py --url "https://www.youtube.com/watch?v=VIDEO_ID"
+python analyze.py --file "C:\videos\interview.mp4" --start 1:00 --end 3:00
+python analyze.py --file video.mp4 --method chrom --no-video        # summary only, fastest
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--url` / `--file` | (one required) | YouTube (any yt-dlp site) URL or local video |
+| `--start`, `--end` | whole video | clip in seconds, `mm:ss` or `hh:mm:ss` |
+| `--method` | `pos` | rPPG algorithm: `pos` (most robust), `chrom`, `green` (baseline) |
+| `--window` | `10` | spectral window in seconds (longer = smoother, slower to react) |
+| `--analysis-width` | `640` | frame width for face detection (lower = faster; landmarks and colour always use full resolution) |
+| `--output-width` | source | width of the annotated video (e.g. `854` to speed up encoding) |
+| `--no-video` | off | skip the annotated video (roughly 2x faster) |
+| `--no-blinks` | off | disable blink analysis |
+| `--out` | `output/` | output root folder |
+
+YouTube downloads (max 720p) are cached in `data/downloads/`, so repeated runs on the same URL
+start immediately.
+
+## Video magnification (MIT EVM and phase-based)
+
+A second tool reveals invisible changes in a video: the **pulse colour** of a face
+(Eulerian colour magnification) or **tiny motions** such as the wrist pulse (linear EVM or the
+phase-based **Riesz pyramid**). It reproduces the MIT SIGGRAPH 2012 results; research notes,
+state of the art and validation are in [docs/MAGNIFICATION.md](docs/MAGNIFICATION.md).
+
+```powershell
+python scripts/evm_reproduce.py                 # download MIT videos, reproduce + compare all cases
+python magnify.py --list                        # presets
+python magnify.py --file data/evm_ref/face.mp4  --preset face        --side-by-side   # like face.wmv
+python magnify.py --file data/evm_ref/wrist.mp4 --preset wrist       --side-by-side   # like wrist.wmv
+python magnify.py --file data/evm_ref/wrist.mp4 --preset wrist-riesz --side-by-side   # phase-based
+python magnify.py --file my_clip.mp4 --preset pulse-auto --stabilize --start 0:10 --end 0:25 --side-by-side
+```
+
+| Option | Meaning |
+|---|---|
+| `--preset` | `face`, `face2-color`, `face2-motion`, `wrist`, `baby`, `baby2` (MIT parameters), `wrist-riesz`, `face2-riesz`, `pulse-color`, `pulse-auto` |
+| `--method` / `--alpha` / `--fl` / `--fh` / ... | override any preset parameter (`color`, `iir`, `butter`, `riesz`) |
+| `--side-by-side` | original and magnified next to each other |
+| `--face-mask` | magnify facial skin only (moving background, talking person) |
+| `--stabilize` | colour only: align the face before magnifying (moving head); with `pulse-auto` the band is set from the rPPG heart rate |
+| `--max-width` | downscale first; the clip is processed in memory, so keep it short (<= ~30 s) |
+
+The same tool is available in the web UI under the **Video magnification** tab. Outputs go to
+`output/magnify/`. Requirements: a steady camera; for colour, a reasonably still face.
+
+## Choosing the rPPG method (`--method`, or *Method* in the apps)
+
+| Method | Use it when | Movement | Light changes |
+|---|---|---|---|
+| **POS** (default, recommended) | always, as the default | best | best |
+| **CHROM** | second opinion, or when POS stays unreliable under warm / coloured light | good | good |
+| **GREEN** | only as a baseline for comparison (still face, bright even light) | poor | poor |
+
+- **POS** (Wang et al. 2017) projects the colour signal onto a plane orthogonal to the skin tone,
+  so brightness changes from movement, shadows or auto exposure cancel while the pulse remains.
+  It assumes no particular skin tone, which makes it the most robust classical method.
+- **CHROM** (de Haan & Jeanne 2013) combines two colour-difference signals built on a fixed
+  skin-tone model; it performs close to POS and can be slightly better or worse depending on the
+  light colour.
+- **GREEN** (Verkruysse et al. 2008) uses only the green channel (strongest blood absorption)
+  and removes no motion or lighting changes; any movement or talking swamps the pulse.
+
+The recording conditions matter more than the method: light the face from the front, keep it
+large in the frame and still, and switch off camera effects. Compare methods by the mean
+confidence in the summary; values below 40 % confidence should not be interpreted with any method.
+
+## Outputs
+
+Each run creates `output/<video-name>_<timestamp>/`:
+
+| File | Content |
+|---|---|
+| `annotated.mp4` | H.264 video with overlay and original audio (plays in browsers) |
+| `summary.md` / `summary.json` | mean/min/max BPM, confidence, arousal distribution, peak arousal, top 5 pulse jumps with timestamps |
+| `timeseries.csv` | one row per second: BPM, raw BPM, SNR, confidence, arousal + label, RMSSD, SDNN, blink rate, motion, per-ROI BPM/SNR, arousal components |
+| `timeline.png` | BPM (reliable parts highlighted), confidence and arousal over time |
+
+All timestamps refer to the **source video** (not the start of the clip).
+
+### Reading the overlay
+
+- **HR** in white = reliable; in **grey** = confidence below 40 %, do not interpret.
+- **Conf**: green >= 60 %, amber 40-60 %, red < 40 %.
+- **Arousal**: 50 = the person's typical level in this clip. *Calm* < 55, *Elevated* 55-70,
+  *High* >= 70, *Unreliable* when confidence < 40 % (the score is then pulled toward 50).
+- The face box colour follows the arousal label; the thin outlines show the forehead/cheek
+  regions the pulse is measured from.
+
+## How it works (short)
+
+1. **Face**: OpenCV YuNet finds all faces; the main subject (large and central, with hysteresis
+   so it does not jump between people) is cropped and MediaPipe FaceLandmarker places 478 landmarks.
+2. **Signal**: mean skin colour of forehead and both cheeks per frame -> **POS** projection ->
+   0.7-3.5 Hz band-pass -> 10 s sliding spectrum every second -> SNR-weighted fusion of the regions.
+3. **Scores**: confidence from SNR, face visibility, head motion and region agreement; arousal from
+   robust z-scores of HR, RMSSD, pulse jumps, blink rate and motion relative to the clip baseline.
+4. **Render**: overlay drawn with OpenCV, piped into ffmpeg (H.264 + original audio).
+
+## Tests
+
+```powershell
+python -m pytest tests -q
+```
+
+Synthetic-signal tests check that POS/CHROM/GREEN recover known heart rates (55/72/110 BPM),
+that POS/CHROM cancel luminance motion artefacts, that the confidence and arousal scores behave
+as designed, and that noise-only input is almost never classified as reliable.
+
+## Limitations
+
+- Accuracy has **not been validated against a contact pulse reference**. On compressed YouTube
+  footage typically 30-70 % of seconds reach the reliability threshold; treat the rest as unknown.
+- One subject at a time; camera cuts and speaker changes reset tracking and lower confidence.
+- Heavy compression, beauty filters, make-up, strong stage lighting, talking and laughing all
+  degrade the signal. Small faces (< ~80 px wide) give weak signals and unreliable blink counts.
+- HRV (RMSSD) from 30 fps compressed video is coarse and used only as soft evidence.
+- The arousal score is relative within a clip; it cannot be compared across people or videos.

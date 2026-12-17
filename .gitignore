@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+models/
+data/
+output/
+*.mp4
+.pytest_cache/
+
+# PyInstaller build output
+build/
+dist/
+
+# third-party reference media (MIT EVM SIGGRAPH 2012 presentation)
+vidmagSIGGRAPH2012/
