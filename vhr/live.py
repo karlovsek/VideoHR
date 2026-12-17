@@ -292,9 +292,10 @@ class LiveAnalyzer:
                 "labels": list(h["label"]), "bbox": boxes, "face": np.ones(len(boxes), bool)}
 
     # ------------------------------------------------------------------ session end
-    def finalize(self, out_dir: Path, meta: dict | None = None):
+    def finalize(self, out_dir: Path, meta: dict | None = None, title: str | None = None):
         """Resample the whole session, run the file pipeline's signal analysis on it and write
-        the reports. Returns (summary dict, markdown, {name: path}) or None if too short."""
+        the reports. `meta` entries override the summary's defaults (e.g. source, source_name).
+        Returns (summary dict, markdown, {name: path}) or None if too short."""
         from . import report
         from .pipeline import analyze_signals, write_reports
 
@@ -339,4 +340,5 @@ class LiveAnalyzer:
                              "column arousal_live used the expanding baseline shown on screen."),
             **(meta or {}),
         }
-        return write_reports(out_dir, info, sig, t0, title=f"Webcam session  |  {self.method.upper()}")
+        return write_reports(out_dir, info, sig, t0,
+                             title=f"{title or 'Webcam session'}  |  {self.method.upper()}")

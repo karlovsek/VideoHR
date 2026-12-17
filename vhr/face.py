@@ -188,6 +188,15 @@ class FaceTracker:
         self._px_s: np.ndarray | None = None
         self._frame_i = 0
         self._last_ts = -1
+        self._ts_offset = 0
+        self._rebase = False
+
+    def reset(self) -> None:
+        """Forget the tracked subject and smoothing, e.g. after a jump in a video. Timestamps
+        may start over (even go backwards): they are re-based to stay increasing."""
+        self._prev_bbox = self._px_s = None
+        self._challenge = self._missing = self._frame_i = 0
+        self._rebase = True
 
     def close(self) -> None:
         self._lm.close()
@@ -283,7 +292,10 @@ class FaceTracker:
         if box is None:
             self._px_s = None
             return None
-        ts = max(int(timestamp_ms), self._last_ts + 1)  # must be strictly increasing
+        if self._rebase:
+            self._ts_offset = self._last_ts + 1000 - int(timestamp_ms)  # a 1 s gap
+            self._rebase = False
+        ts = max(int(timestamp_ms) + self._ts_offset, self._last_ts + 1)  # strictly increasing
         self._last_ts = ts
         H, W = frame_bgr.shape[:2]
         bx0, by0, bx1, by1 = box * (W, H, W, H)

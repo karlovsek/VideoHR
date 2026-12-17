@@ -2,11 +2,15 @@
 
 Run: python live_app.py   (packaged: "VideoHR Live.exe", see build_live.ps1)
 
+The source is a webcam (vhr.camera.Camera) or a saved video (vhr.filesource.FileSource, same
+interface, frames stamped with video time); the worker does not care which.
+
 Threads
 -------
-camera thread      cv2.VideoCapture (DirectShow) -> timestamped frame queue (+ optional recording)
+source thread      camera: cv2.VideoCapture (DirectShow) -> timestamped frame queue (+ recording)
+                   file: decode -> frame queue, paced to real time or as fast as possible
 processing thread  FaceTracker on every frame -> LiveAnalyzer.add; tick() once per second;
-                   overlay drawn on the newest frame only
+                   overlay drawn on the newest frame only (file export: on every frame)
 UI thread (Qt)     paints the newest frame and the side panel; never blocks on analysis
 
 NOT a lie detector: arousal is physiological activation relative to this session's baseline.
@@ -21,7 +25,7 @@ import sys
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -29,11 +33,12 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QSettings, Qt, QThread, QTi
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QImage, QPainter,
                            QPainterPath, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
-                               QMessageBox, QProgressBar, QPushButton, QSizePolicy, QTextBrowser,
-                               QVBoxLayout, QWidget)
+                               QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+                               QSlider, QTextBrowser, QVBoxLayout, QWidget)
 
 from vhr.config import METHODS, OUTPUT_DIR
+from vhr.report import fmt_ts
 
 APP_NAME = "VideoHR Live"
 RESOLUTIONS = {"640 x 480": (640, 480), "1280 x 720": (1280, 720), "1920 x 1080": (1920, 1080)}
@@ -45,6 +50,11 @@ DARK_SKIN = 70.0  # mean skin brightness (0-255) below which the pulse signal dr
 SMALL_FACE = 0.15  # face narrower than this share of the frame: ask to move closer
 LOCK_AFTER_S = 2.0  # let auto exposure settle before locking it
 TREND_S = 120
+FILE_ITEM = -2  # source dropdown: data of the "Video file..." entry
+FILE_ENTRY = "Video file..."
+VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".webm", ".wmv")
+VIDEO_FILTER = f"Videos ({' '.join('*' + e for e in VIDEO_EXTS)});;All files (*)"
+SPEEDS = {"Real time": True, "As fast as possible": False}
 
 METHOD_TIPS = {
     "POS": "Best choice (default). Most robust to head movement and lighting changes.",
@@ -94,6 +104,15 @@ The method matters less than the recording conditions. For a reliable reading:
 Watch the **confidence** value: below 40 % the heart rate is shown in grey and should not be
 interpreted, whatever the method. If you want to compare methods, run the same conditions with
 each and keep the one with the higher average confidence (shown in the session summary).
+
+### Saved videos
+Choose **Video file...** as the source (or drop a video onto the window) to analyse a recording
+with the same overlay. Video compression works against rPPG: encoders throw away exactly the
+small, slow colour changes the pulse consists of, and YouTube or messenger copies are compressed
+hard. Expect lower confidence than with a live webcam, especially for small faces, dark footage or
+low bit rates. Original camera files work best. Jumping with the position slider restarts the
+analysis from the new position (10 s until the first heart rate, 60 reliable seconds until the
+arousal baseline is ready); the report covers the part played since the last jump.
 """
 
 LABEL_COLORS = {"Calm": "#5ac878", "Elevated": "#fabe28", "High": "#eb3c3c",
@@ -101,22 +120,37 @@ LABEL_COLORS = {"Calm": "#5ac878", "Elevated": "#fabe28", "High": "#eb3c3c",
 
 
 # =========================================================================== processing
-def capture_hint(m, st) -> str | None:
-    """What the user can change to get a usable signal (None = nothing to say)."""
+HINTS = {  # cause: (live webcam: what the user can change, video file: what the footage has)
+    "no_face": ("No face found - face the camera", "No face found in this frame"),
+    "dark": ("Face too dark - add light in front of you (lamp or window facing you)",
+             "Face dark in this video - weak pulse signal"),
+    "hidden": ("Part of the face hidden or turned away - face the camera, keep hands off the face",
+               "Part of the face hidden or turned away"),
+    "small": ("Face small in the image - move closer to the camera",
+              "Face small in the image - weak pulse signal"),
+    "motion": ("Head moving a lot - sit still for a steadier reading",
+               "Head moving a lot - values less steady"),
+}
+
+
+def capture_hint(m, st, file_mode: bool = False) -> str | None:
+    """What limits the signal right now (None = nothing to say). Live: what the user can
+    change. Video file (`file_mode`): describes the footage, since nothing can be changed."""
     if st is not None and st.low_fps:
         return f"Frame rate too low for pulse ({st.input_fps:.0f} fps < 15) - values unreliable"
     if m is None:
-        return "No face found - face the camera"
-    skin = np.nanmean(m.rgb) if np.isfinite(m.rgb).any() else np.nan
-    if np.isfinite(skin) and skin < DARK_SKIN:
-        return "Face too dark - add light in front of you (lamp or window facing you)"
-    if np.isnan(m.rgb).any():
-        return "Part of the face hidden or turned away - face the camera, keep hands off the face"
-    if m.bbox[2] - m.bbox[0] < SMALL_FACE:
-        return "Face small in the image - move closer to the camera"
-    if st is not None and st.motion > 0.5:
-        return "Head moving a lot - sit still for a steadier reading"
-    return None
+        cause = "no_face"
+    elif np.isfinite(m.rgb).any() and np.nanmean(m.rgb) < DARK_SKIN:
+        cause = "dark"
+    elif np.isnan(m.rgb).any():
+        cause = "hidden"
+    elif m.bbox[2] - m.bbox[0] < SMALL_FACE:
+        cause = "small"
+    elif st is not None and st.motion > 0.5:
+        cause = "motion"
+    else:
+        return None
+    return HINTS[cause][file_mode]
 
 
 def analysis_widths(frame_w: int, face_frac: float | None, current: int | None) -> tuple[int, int]:
@@ -139,22 +173,56 @@ def analysis_widths(frame_w: int, face_frac: float | None, current: int | None) 
 
 
 
+@dataclass
+class SessionSpec:
+    """What a session analyses: a camera (index, size) or a video file (path, clip, speed)."""
+    cam_index: int = -1
+    size: tuple[int, int] = (1280, 720)
+    file: Path | None = None
+    start: str | None = None  # "mm:ss", seconds or None
+    end: str | None = None
+    realtime: bool = True
+    export: bool = False  # file only: save annotated.mp4 with the source audio
+
+    @property
+    def is_file(self) -> bool:
+        return self.file is not None
+
+
+class _Segment:
+    """Analysis state of one continuous stretch of input. A file session starts a new segment
+    after every seek, so the analysis never sees time jump backwards."""
+
+    def __init__(self, method: str):
+        from vhr.live import LiveAnalyzer
+        from vhr.render import Overlay
+        self.analyzer = LiveAnalyzer(method)
+        self.overlay = Overlay(self.analyzer.overlay_data(), fps=1.0, first=0)
+        self.export_overlay = Overlay(self.analyzer.overlay_data(), fps=1.0, first=0)
+        self.aw: int | None = None
+        self.last_m = None
+        self.last_tick = -math.inf
+        self.t_first: float | None = None
+
+
 class LiveWorker(QThread):
     frame_ready = Signal(QImage)
     state_ready = Signal(object)  # LiveState
     stats_ready = Signal(dict)
+    source_ready = Signal(float, float)  # file sessions: clip start and end (s in the video)
     message = Signal(str)
     failed = Signal(str)
     finished_session = Signal(object)  # dict with out_dir, summary_md, files or None
 
-    def __init__(self, cam_index: int, size: tuple[int, int], method: str, lock: bool,
-                 record: bool, mirror: bool, out_root: Path):
+    def __init__(self, spec: SessionSpec, method: str, lock: bool, record: bool, mirror: bool,
+                 out_root: Path):
         super().__init__()
-        self.cam_index, self.size, self.method = cam_index, size, method
-        self.lock, self.record, self.mirror, self.out_root = lock, record, mirror, out_root
+        self.spec, self.method, self.out_root = spec, method, out_root
+        file = spec.is_file
+        self.lock, self.record, self.mirror = lock and not file, record and not file, mirror and not file
         self._stop = threading.Event()
         self._frame_busy = threading.Event()  # UI has not painted the last frame yet
-        self.camera = None
+        self.camera = None  # the frame source (vhr.camera.Camera or vhr.filesource.FileSource)
         self.view_size = (DISPLAY_MAX_W, 720)
         self._frame_sent = 0.0
 
@@ -165,27 +233,46 @@ class LiveWorker(QThread):
         self._frame_busy.clear()
 
     def open_camera_settings(self) -> None:
-        if self.camera is not None:
+        if self.camera is not None and not self.spec.is_file:
             self.camera.request_settings_dialog()
 
     def set_mirror(self, on: bool) -> None:
-        self.mirror = on
+        self.mirror = on and not self.spec.is_file
 
     def set_view_size(self, w: int, h: int) -> None:
         """Target size of the preview: frames are scaled here (OpenCV releases the GIL),
         so the UI thread only blits them."""
         self.view_size = (max(w, 16), max(h, 16))
 
-    def run(self) -> None:  # noqa: C901 - linear session flow
+    # ------------------------------------------------------------------ file playback
+    def set_paused(self, paused: bool) -> None:
+        src = self.camera
+        if src is not None and self.spec.is_file:
+            src.pause() if paused else src.resume()
+
+    def seek(self, t: float) -> None:
+        if self.camera is not None and self.spec.is_file:
+            self.camera.seek(t)
+
+    def _make_source(self):
+        sp = self.spec
+        if sp.is_file:
+            from vhr.filesource import FileSource
+            return FileSource(sp.file, sp.start, sp.end, realtime=sp.realtime)
         from vhr.camera import Camera
+        return Camera(sp.cam_index, *sp.size)
+
+    def run(self) -> None:  # noqa: C901 - linear session flow
+        from vhr.camera import Recorder
+        from vhr.config import run_dir
         from vhr.face import FaceTracker
-        from vhr.live import LiveAnalyzer
-        from vhr.render import Overlay
         from vhr.video import resize_to_width
 
+        sp, file = self.spec, self.spec.is_file
         t_begin = time.perf_counter()
-        self.message.emit("Opening camera and loading face model...")
-        # The face model loads while the camera opens (each takes ~1-2 s).
+        self.message.emit("Opening video and loading face model..." if file
+                          else "Opening camera and loading face model...")
+        # The face model loads while the source opens (each takes ~1-2 s).
         model: dict = {}
 
         def load_model():
@@ -195,13 +282,16 @@ class LiveWorker(QThread):
                 model["error"] = exc
         loader = threading.Thread(target=load_model, daemon=True)
         loader.start()
-        cam = Camera(self.cam_index, *self.size)
+        cam = None
         try:
+            cam = self._make_source()
             cam.open()
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError, FileNotFoundError, OSError) as exc:
             loader.join()
             if "tracker" in model:
                 model["tracker"].close()
+            if cam is not None:
+                cam.stop()
             self.failed.emit(str(exc))
             self.finished_session.emit(None)
             return
@@ -213,25 +303,51 @@ class LiveWorker(QThread):
             return
         tracker = model["tracker"]
         self.camera = cam
-        out_dir = self.out_root / f"webcam_{datetime.now():%Y%m%d-%H%M%S}"
-        analyzer = LiveAnalyzer(self.method)
-        overlay = Overlay(analyzer.overlay_data(), fps=1.0, first=0)
+        out_dir = run_dir(self.out_root, sp.file.stem if file else "webcam")
+        seg = _Segment(self.method)
 
         cam.start()
         if self.record:
             out_dir.mkdir(parents=True, exist_ok=True)
             cam.start_recording(out_dir / "recording.mp4")
-        self.message.emit(f"Camera {cam.size[0]}x{cam.size[1]} running "
-                          f"(ready in {time.perf_counter() - t_begin:.1f} s)")
-        t0 = None
+        if file:
+            self.source_ready.emit(cam.start_time, cam.end_time)
+            self.message.emit(f"{sp.file.name}: {cam.size[0]}x{cam.size[1]}, "
+                              f"{cam.nominal_fps:.1f} fps, {cam.end_time - cam.start_time:.0f} s "
+                              f"(ready in {time.perf_counter() - t_begin:.1f} s)")
+        else:
+            self.message.emit(f"Camera {cam.size[0]}x{cam.size[1]} running "
+                              f"(ready in {time.perf_counter() - t_begin:.1f} s)")
+        t0 = 0.0 if file else None  # analysis time = video time (file) or time since start
         locked = False
-        last_tick = -1.0
         proc_times: deque[float] = deque(maxlen=60)
+        speed_pts: deque[tuple[float, float]] = deque(maxlen=60)  # (wall, video time)
         last_stats = 0.0
-        last_m = None
         frame_ms_max = tick_ms = 0.0
-        aw = None
         max_batch = 0
+        generation = 0
+        writer = None  # file export: Recorder of annotated frames (+ source audio)
+        export_path = out_dir / "annotated.mp4"
+        reached_end = False
+
+        def tick(t_now: float) -> None:
+            nonlocal tick_ms
+            seg.last_tick = t_now
+            a = time.perf_counter()
+            st = seg.analyzer.tick()
+            tick_ms = 1000 * (time.perf_counter() - a)
+            if st is not None:
+                seg.overlay.d = seg.export_overlay.d = seg.analyzer.overlay_data()
+                self.state_ready.emit(st)
+
+        def close_writer(discard: bool) -> None:
+            nonlocal writer
+            if writer is not None:
+                writer.close()
+                writer = None
+                if discard:
+                    export_path.unlink(missing_ok=True)
+
         try:
             while not self._stop.is_set():
                 frames = cam.get_all(0.5)
@@ -239,21 +355,50 @@ class LiveWorker(QThread):
                     self.failed.emit(cam.error)
                     break
                 if not frames:
+                    if file and cam.done:
+                        reached_end = True
+                        break
                     continue
                 if t0 is None:
                     t0 = frames[0].t
                 for f in frames:  # every frame feeds the signal
+                    if f.generation != generation:  # seek: start a fresh analysis
+                        generation = f.generation
+                        seg = _Segment(self.method)
+                        tracker.reset()
+                        close_writer(discard=True)
+                        speed_pts.clear()
+                        self.state_ready.emit(None)
                     a = time.perf_counter()
-                    face_frac = None if last_m is None else float(last_m.bbox[2] - last_m.bbox[0])
-                    aw, dw = analysis_widths(f.image.shape[1], face_frac, aw)
-                    small, _ = resize_to_width(f.image, aw)
+                    face_frac = (None if seg.last_m is None
+                                 else float(seg.last_m.bbox[2] - seg.last_m.bbox[0]))
+                    seg.aw, dw = analysis_widths(f.image.shape[1], face_frac, seg.aw)
+                    small, _ = resize_to_width(f.image, seg.aw)
                     det, _ = resize_to_width(small, dw)
                     t = f.t - t0
-                    last_m = tracker.process(small, det, int(t * 1000))
-                    analyzer.add(t, last_m)
+                    seg.last_m = tracker.process(small, det, int(t * 1000))
+                    seg.analyzer.add(t, seg.last_m)
+                    if seg.t_first is None:
+                        seg.t_first = t
                     now = time.perf_counter()
                     proc_times.append(now)
+                    speed_pts.append((now, t))
                     frame_ms_max = max(frame_ms_max, 1000 * (now - a))
+                    if file:
+                        if t - seg.last_tick >= 1.0:
+                            tick(t)
+                        if sp.export:
+                            if writer is None:
+                                out_dir.mkdir(parents=True, exist_ok=True)
+                                # writes block, so 1 s of buffer is enough (8 frames
+                                # measured ~10 % slower, 90 frames hold ~250 MB at 720p)
+                                writer = Recorder(export_path, *cam.size, cam.nominal_fps,
+                                                  max_queue=30,
+                                                  audio=(sp.file, t, cam.end_time - t))
+                            # only the newest frame is used again (for the preview)
+                            img = f.image.copy() if f is frames[-1] else f.image
+                            writer.write(self._annotate(img, t, seg.last_m, seg.analyzer,
+                                                        seg.export_overlay), block=True)
                 newest = frames[-1]
                 t_now = newest.t - t0
 
@@ -263,33 +408,35 @@ class LiveWorker(QThread):
                 while not cam.messages.empty():
                     self.message.emit(cam.messages.get_nowait())
 
-                if t_now - last_tick >= 1.0:
-                    last_tick = t_now
-                    a = time.perf_counter()
-                    st = analyzer.tick()
-                    tick_ms = 1000 * (time.perf_counter() - a)
-                    if st is not None:
-                        overlay.d = analyzer.overlay_data()
-                        self.state_ready.emit(st)
-                if len(analyzer.recent_boxes) < 15:
-                    overlay._corner = None  # pick the panel corner once the face position is known
+                if not file and t_now - seg.last_tick >= 1.0:
+                    tick(t_now)
+                if len(seg.analyzer.recent_boxes) < 15:
+                    # pick the panel corner once the face position is known
+                    seg.overlay._corner = seg.export_overlay._corner = None
 
                 # ---- display: newest frame only, skipped while the UI is still painting
                 if (not self._frame_busy.is_set()
                         or time.perf_counter() - self._frame_sent > FRAME_TIMEOUT_S):
-                    self._emit_frame(newest, t_now, last_m, analyzer, overlay, cam, proc_times)
+                    self._emit_frame(newest, t_now, seg)
 
                 now = time.perf_counter()
                 if now - last_stats >= 0.5:
                     last_stats = now
                     pt = list(proc_times)
-                    self.stats_ready.emit({
-                        "cam_fps": cam.fps,
+                    stats = {
+                        "file": file, "cam_fps": cam.fps,
                         "proc_fps": (len(pt) - 1) / (pt[-1] - pt[0]) if len(pt) > 2 else 0.0,
-                        "latency_ms": 1000 * (now - newest.t),
-                        "dropped": cam.dropped, "session_s": t_now,
-                        "face": last_m is not None, "frame_ms_max": frame_ms_max,
-                        "tick_ms": tick_ms, "batch": max_batch})
+                        "latency_ms": 1000 * (now - newest.t) if not file else 0.0,
+                        "dropped": cam.dropped, "session_s": t_now - (seg.t_first or 0.0),
+                        "face": seg.last_m is not None, "frame_ms_max": frame_ms_max,
+                        "tick_ms": tick_ms, "batch": max_batch}
+                    if file:
+                        sw = list(speed_pts)
+                        dw_ = sw[-1][0] - sw[0][0] if len(sw) > 2 else 0.0
+                        stats.update(
+                            position_s=t_now, end_s=cam.end_time, video_fps=cam.nominal_fps,
+                            speed=(sw[-1][1] - sw[0][1]) / dw_ if dw_ > 0 else 0.0)
+                    self.stats_ready.emit(stats)
                     frame_ms_max, max_batch = 0.0, 0
                 max_batch = max(max_batch, len(frames))
         except Exception as exc:  # noqa: BLE001 - keep the app alive, report the error
@@ -298,27 +445,60 @@ class LiveWorker(QThread):
             cam.stop()
             tracker.close()
             self.camera = None
+            try:
+                close_writer(discard=False)
+            except Exception as exc:  # noqa: BLE001
+                self.failed.emit(f"Annotated video could not be finished: {exc}")
 
         # ---- reports
         result = None
+        analyzer = seg.analyzer
         if analyzer.ready:
             self.message.emit("Writing session report...")
             try:
-                summary, md, files = analyzer.finalize(out_dir, {
-                    "camera_index": self.cam_index, "resolution": f"{cam.size[0]}x{cam.size[1]}",
-                    "frames_dropped": cam.dropped})
+                if file:
+                    meta = {"source": "file", "source_name": sp.file.name,
+                            "resolution": f"{cam.size[0]}x{cam.size[1]}",
+                            "video_fps": round(cam.nominal_fps, 3),
+                            "playback": "real time" if sp.realtime else "as fast as possible",
+                            "processing_s": round(time.perf_counter() - t_begin, 1),
+                            "reached_end": reached_end}
+                    title = sp.file.stem[:80]
+                else:
+                    meta = {"camera_index": sp.cam_index,
+                            "resolution": f"{cam.size[0]}x{cam.size[1]}",
+                            "frames_dropped": cam.dropped}
+                    title = None
+                summary, md, files = analyzer.finalize(out_dir, meta, title=title)
                 if self.record and (out_dir / "recording.mp4").exists():
                     files["recording"] = out_dir / "recording.mp4"
+                if export_path.exists():
+                    files["annotated"] = export_path
                 result = {"out_dir": out_dir, "summary_md": md, "files": files}
             except Exception as exc:  # noqa: BLE001
                 self.failed.emit(f"Report could not be written: {exc}")
         else:
+            export_path.unlink(missing_ok=True)
             if out_dir.exists() and not any(out_dir.iterdir()):
                 out_dir.rmdir()
             self.message.emit("Session shorter than 10 s - no report written")
         self.finished_session.emit(result)
 
-    def _emit_frame(self, fr, t_now, m, analyzer, overlay, cam, proc_times) -> None:
+    @staticmethod
+    def _annotate(img, t_now, m, analyzer, overlay, footer=None, mirror=False):
+        """Draw the overlay for face measurement `m` onto `img` (in place, returned)."""
+        bbox = polys = None
+        if m is not None:
+            bbox, polys = m.bbox, m.polys
+            if mirror:
+                bbox = np.array([1 - bbox[2], bbox[1], 1 - bbox[0], bbox[3]])
+                polys = polys.copy()
+                polys[:, 0] = 1 - polys[:, 0]
+        st = analyzer.last
+        label = st.label if st else ("Calibrating" if m is not None else "Unreliable")
+        return overlay.draw_at(img, t_now, bbox, polys, label, footer)
+
+    def _emit_frame(self, fr, t_now, seg: _Segment) -> None:
         import cv2
         img = fr.image
         vw, vh = self.view_size
@@ -328,21 +508,14 @@ class LiveWorker(QThread):
                              interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
         else:
             img = img.copy()  # the recorder may still be writing this frame
-        bbox = polys = None
-        if m is not None:
-            bbox, polys = m.bbox, m.polys
-        if self.mirror:
+        mirror = self.mirror
+        if mirror:
             img = cv2.flip(img, 1)
-            if bbox is not None:
-                bbox = np.array([1 - bbox[2], bbox[1], 1 - bbox[0], bbox[3]])
-                polys = polys.copy()
-                polys[:, 0] = 1 - polys[:, 0]
-        st = analyzer.last
-        label = st.label if st else ("Calibrating" if m is not None else "Unreliable")
-        footer = capture_hint(m, st)
-        if footer is None and st is None:
+        m, analyzer = seg.last_m, seg.analyzer
+        footer = capture_hint(m, analyzer.last, file_mode=self.spec.is_file)
+        if footer is None and analyzer.last is None:
             footer = f"Collecting signal... {max(analyzer.window_s - analyzer.duration, 0):.0f} s"
-        overlay.draw_at(img, t_now, bbox, polys, label, footer)
+        self._annotate(img, t_now, m, analyzer, seg.overlay, footer, mirror)
         h, w = img.shape[:2]
         qimg = QImage(img.data, w, h, img.strides[0], QImage.Format.Format_BGR888).copy()
         self._frame_busy.set()
@@ -533,11 +706,13 @@ class SidePanel(QFrame):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(3)
         self.vals: dict[str, QLabel] = {}
+        self.names: dict[str, QLabel] = {}
         items = [("rmssd", "HRV (RMSSD)"), ("blink", "Blink rate"), ("motion", "Head motion"),
                  ("face", "Face visible"), ("cam", "Camera"), ("proc", "Processing"),
                  ("lat", "Latency"), ("drop", "Dropped frames"), ("time", "Session")]
         for i, (k, name) in enumerate(items):
-            grid.addWidget(small(name), i, 0)
+            self.names[k] = small(name)
+            grid.addWidget(self.names[k], i, 0)
             v = QLabel("--")
             v.setStyleSheet("color:#d8dce2;font-size:9pt")
             v.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -546,7 +721,7 @@ class SidePanel(QFrame):
         lay.addLayout(grid)
         lay.addStretch()
 
-        note = QLabel("Physiological arousal relative to your own baseline in this session. "
+        note = QLabel("Physiological arousal relative to the baseline of this session. "
                       "This is <b>not a lie detector</b>: arousal also rises with talking, "
                       "excitement, movement or poor lighting. Grey values are unreliable.")
         note.setWordWrap(True)
@@ -555,6 +730,14 @@ class SidePanel(QFrame):
         self.open_btn = QPushButton("Open last session folder")
         self.open_btn.setEnabled(False)
         lay.addWidget(self.open_btn)
+
+    def set_file_mode(self, file: bool) -> None:
+        """Statistics rows: camera rate, latency and drops for a webcam; video frame rate,
+        playback speed and position for a video file."""
+        for k, cam_name, file_name in (("cam", "Camera", "Video"), ("lat", "Latency", "Speed"),
+                                       ("drop", "Dropped frames", "Position"),
+                                       ("time", "Session", "Analysed")):
+            self.names[k].setText(file_name if file else cam_name)
 
     def reset(self) -> None:
         self.hr.setText("--")
@@ -571,6 +754,9 @@ class SidePanel(QFrame):
             v.setText("--")
 
     def update_state(self, st) -> None:
+        if st is None:  # analysis restarted (video seek)
+            self.reset()
+            return
         reliable = st.confidence >= 40 and not st.low_fps
         self.hr.setText(f"{st.bpm:.0f}" if math.isfinite(st.bpm) else "--")
         self.hr.setStyleSheet("font-size:44pt;font-weight:600;color:"
@@ -603,12 +789,16 @@ class SidePanel(QFrame):
         self.vals["face"].setText(fmt(100 * st.face_ratio, ".0f", " %"))
 
     def update_stats(self, s: dict) -> None:
-        self.vals["cam"].setText(f"{s['cam_fps']:.1f} fps")
         self.vals["proc"].setText(f"{s['proc_fps']:.1f} fps")
-        self.vals["lat"].setText(f"{s['latency_ms']:.0f} ms")
-        self.vals["drop"].setText(str(s["dropped"]))
-        m, sec = divmod(int(s["session_s"]), 60)
-        self.vals["time"].setText(f"{m}:{sec:02d}")
+        if s.get("file"):
+            self.vals["cam"].setText(f"{s['video_fps']:.1f} fps")
+            self.vals["lat"].setText(f"{s['speed']:.2f} x real time")
+            self.vals["drop"].setText(f"{fmt_ts(s['position_s'])} / {fmt_ts(s['end_s'])}")
+        else:
+            self.vals["cam"].setText(f"{s['cam_fps']:.1f} fps")
+            self.vals["lat"].setText(f"{s['latency_ms']:.0f} ms")
+            self.vals["drop"].setText(str(s["dropped"]))
+        self.vals["time"].setText(fmt_ts(s["session_s"]))
 
 
 class SummaryDialog(QDialog):
@@ -656,13 +846,19 @@ def open_folder(path: Path) -> None:
 
 # =========================================================================== main window
 class MainWindow(QMainWindow):
+    session_finished = Signal(object)  # after on_finished: the result dict or None
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
         self.resize(1360, 820)
+        self.setAcceptDrops(True)
         self.settings = QSettings("VideoHR", "VideoHR Live")
         self.worker: LiveWorker | None = None
         self.last_out: Path | None = None
+        self.file_path: Path | None = None
+        self._source_idx = 0  # dropdown entry to return to when the file dialog is cancelled
+        self._paused = False
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -670,12 +866,15 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
+        # ---- top bar: source, camera options, method, start
         bar = QFrame()
         bar.setStyleSheet("QFrame{background:#1d2125}")
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(12, 8, 12, 8)
         self.cam_box = QComboBox()
         self.cam_box.setMinimumWidth(200)
+        self.cam_box.setToolTip("A webcam, or the last entry to analyse a saved video file "
+                                "(you can also drop a video onto the window)")
         self.res_box = QComboBox()
         self.res_box.addItems(list(RESOLUTIONS))
         self.method_box = QComboBox()
@@ -701,15 +900,9 @@ class MainWindow(QMainWindow):
         self.start_btn = QPushButton("Start")
         self.start_btn.setMinimumWidth(110)
         self._style_start(True)
-        for lbl, w in (("Camera", self.cam_box), ("Resolution", self.res_box),
-                       ("Method", self.method_box)):
-            l_ = QLabel(lbl)
-            l_.setStyleSheet("color:#8a9099")
-            bl.addWidget(l_)
-            bl.addWidget(w)
-            if w is self.method_box:
-                bl.addWidget(self.method_help_btn)
-            bl.addSpacing(8)
+        labels = _labeled(bl, [("Source", self.cam_box), ("Resolution", self.res_box),
+                               ("Method", self.method_box, self.method_help_btn)])
+        self._res_label = labels[1]
         for w in (self.lock_chk, self.mirror_chk, self.rec_chk):
             bl.addWidget(w)
         bl.addStretch()
@@ -717,12 +910,75 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.start_btn)
         root.addWidget(bar)
 
+        # ---- file bar (video file mode): file, clip, speed, export
+        self.file_bar = QFrame()
+        self.file_bar.setStyleSheet("QFrame{background:#1a1e22}")
+        fl = QHBoxLayout(self.file_bar)
+        fl.setContentsMargins(12, 4, 12, 6)
+        self.file_lbl = QLabel("No video chosen")
+        self.file_lbl.setStyleSheet("color:#d8dce2;font-weight:600")
+        self.file_btn = QPushButton("Choose...")
+        self.file_btn.clicked.connect(self.choose_file)
+        self.start_edit = QLineEdit()
+        self.start_edit.setPlaceholderText("0:00")
+        self.end_edit = QLineEdit()
+        self.end_edit.setPlaceholderText("end")
+        for e in (self.start_edit, self.end_edit):
+            e.setFixedWidth(70)
+            e.setToolTip("Time in the video: seconds, m:ss or h:mm:ss. Empty = from the "
+                         "beginning / to the end.")
+        self.speed_box = QComboBox()
+        self.speed_box.addItems(list(SPEEDS))
+        self.speed_box.setToolTip("Real time: plays like a video (slower if the computer cannot "
+                                  "keep up; no frames are skipped). As fast as possible: for a "
+                                  "quick report; the result is the same.")
+        self.export_chk = QCheckBox("Save annotated video")
+        self.export_chk.setToolTip("Also write annotated.mp4: every frame with the overlay, "
+                                   "plus the original audio. Costs some speed.")
+        fl.addWidget(self.file_lbl, 1)
+        fl.addWidget(self.file_btn)
+        fl.addSpacing(12)
+        _labeled(fl, [("Start", self.start_edit), ("End", self.end_edit),
+                      ("Speed", self.speed_box)])
+        fl.addWidget(self.export_chk)
+        root.addWidget(self.file_bar)
+
+        # ---- body: video (+ playback bar) and side panel
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(0)
         self.view = VideoView()
+        left.addWidget(self.view, 1)
+        self.play_bar = QFrame()
+        self.play_bar.setStyleSheet("QFrame{background:#1a1e22}")
+        pl = QHBoxLayout(self.play_bar)
+        pl.setContentsMargins(10, 4, 10, 4)
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setFixedWidth(80)
+        self.pause_btn.setToolTip("Pause / resume playback (P)")
+        self.pause_btn.clicked.connect(self.toggle_pause)
+        self.pos_lbl = QLabel("0:00")
+        self.end_lbl = QLabel("0:00")
+        for l_ in (self.pos_lbl, self.end_lbl):
+            l_.setStyleSheet("color:#c8ccd2")
+            l_.setMinimumWidth(48)
+        self.end_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setToolTip("Drag to jump. The analysis restarts from the new position "
+                               "(the heart rate needs 10 s of signal again).")
+        self.slider.sliderReleased.connect(self._seek_to_slider)
+        self.slider.actionTriggered.connect(self._slider_action)
+        self.slider.sliderMoved.connect(lambda v: self.pos_lbl.setText(fmt_ts(v / 10)))
+        pl.addWidget(self.pause_btn)
+        pl.addWidget(self.pos_lbl)
+        pl.addWidget(self.slider, 1)
+        pl.addWidget(self.end_lbl)
+        left.addWidget(self.play_bar)
+        body.addLayout(left, 1)
         self.panel = SidePanel()
-        body.addWidget(self.view, 1)
         body.addWidget(self.panel)
         root.addLayout(body, 1)
 
@@ -731,12 +987,16 @@ class MainWindow(QMainWindow):
         self.settings_btn.clicked.connect(lambda: self.worker and self.worker.open_camera_settings())
         self.mirror_chk.toggled.connect(lambda on: self.worker and self.worker.set_mirror(on))
         self.panel.open_btn.clicked.connect(lambda: self.last_out and open_folder(self.last_out))
+        self.cam_box.activated.connect(self._source_chosen)
         quit_act = QAction("Quit", self, shortcut="Ctrl+Q", triggered=self.close)
         self.addAction(quit_act)
         space = QAction(self, shortcut="Space", triggered=self.toggle)
         self.addAction(space)
+        pause = QAction(self, shortcut="P", triggered=self.toggle_pause)
+        self.addAction(pause)
 
         self._load_settings()
+        self._update_mode()
         QTimer.singleShot(0, self.refresh_cameras)
         # Import the heavy modules (MediaPipe, SciPy, Matplotlib) while the user picks a camera.
         threading.Thread(target=_warm_up, daemon=True).start()
@@ -756,15 +1016,20 @@ class MainWindow(QMainWindow):
         self.lock_chk.setChecked(s.value("lock_exposure", False, type=bool))
         self.mirror_chk.setChecked(s.value("mirror", True, type=bool))
         self.rec_chk.setChecked(False)  # privacy: never remembered as on
+        self.speed_box.setCurrentText(s.value("file_speed", next(iter(SPEEDS))))
+        self.export_chk.setChecked(s.value("file_export", False, type=bool))
 
     def _save_settings(self) -> None:
         s = self.settings
         s.setValue("window_geometry", self.saveGeometry())
-        s.setValue("camera", self.cam_box.currentText())
+        if not self.file_mode:
+            s.setValue("camera", self.cam_box.currentText())
         s.setValue("resolution", self.res_box.currentText())
         s.setValue("method", self.method_box.currentText())
         s.setValue("lock_exposure", self.lock_chk.isChecked())
         s.setValue("mirror", self.mirror_chk.isChecked())
+        s.setValue("file_speed", self.speed_box.currentText())
+        s.setValue("file_export", self.export_chk.isChecked())
 
     def refresh_cameras(self) -> None:
         from vhr.camera import list_cameras
@@ -772,15 +1037,134 @@ class MainWindow(QMainWindow):
         cams = list_cameras()
         for idx, name in cams:
             self.cam_box.addItem(f"{idx}: {name}", idx)
-        if not cams:
-            self.cam_box.addItem("No camera found", -1)
-            self.start_btn.setEnabled(False)
-            self.view.clear("No camera found. Connect a webcam and restart the app.")
+        self.cam_box.addItem(FILE_ENTRY, FILE_ITEM)
+        if self.file_path is not None:  # a video was dropped before the list was ready
+            self.cam_box.setCurrentIndex(self.cam_box.count() - 1)
+        elif not cams:
+            self.cam_box.setCurrentIndex(self.cam_box.count() - 1)
+            self.view.clear("No camera found. Choose a video file, or connect a webcam "
+                            "and restart the app.")
+        else:
+            prev = self.settings.value("camera", "")
+            if prev and self.cam_box.findText(prev) >= 0:
+                self.cam_box.setCurrentText(prev)
+            self.statusBar().showMessage(f"{len(cams)} camera(s) found", 4000)
+        self._source_idx = self.cam_box.currentIndex()
+        self._update_mode()
+
+    # ------------------------------------------------------------------ video files
+    @property
+    def file_mode(self) -> bool:
+        return self.cam_box.currentData() == FILE_ITEM
+
+    def _source_chosen(self, index: int) -> None:
+        if self.cam_box.itemData(index) == FILE_ITEM:
+            if not self.choose_file():  # cancelled: back to the previous source
+                if self.file_path is None:
+                    self.cam_box.setCurrentIndex(self._source_idx)
+        self._source_idx = self.cam_box.currentIndex()
+        self._update_mode()
+
+    def choose_file(self) -> bool:
+        folder = self.settings.value("last_folder", "")
+        if self.file_path is not None:
+            folder = str(self.file_path.parent)
+        path, _ = QFileDialog.getOpenFileName(self, "Open a video", folder, VIDEO_FILTER)
+        if not path:
+            return False
+        self.set_file(Path(path))
+        return True
+
+    def set_file(self, path: Path) -> None:
+        self.file_path = path
+        self.settings.setValue("last_folder", str(path.parent))
+        i = self.cam_box.findData(FILE_ITEM)
+        if i >= 0:
+            self.cam_box.setCurrentIndex(i)
+            self._source_idx = i
+        self.file_lbl.setText(path.name)
+        self.file_lbl.setToolTip(str(path))
+        self.start_edit.clear()
+        self.end_edit.clear()
+        self._update_mode()
+        self.statusBar().showMessage(f"Video chosen: {path}. Press Start.", 6000)
+
+    def _update_mode(self) -> None:
+        file = self.file_mode
+        for w in (self.res_box, self._res_label, self.lock_chk, self.mirror_chk, self.rec_chk,
+                  self.settings_btn):
+            w.setVisible(not file)
+        self.file_bar.setVisible(file)
+        self.play_bar.setVisible(file)
+        self.panel.set_file_mode(file)
+        if self.worker is None:
+            self._set_playback(False)
+            data = self.cam_box.currentData()
+            self.start_btn.setEnabled(self.file_path is not None if file
+                                      else data is not None and data >= 0)
+            if file:
+                self.view.clear("Press Start to analyse the video" if self.file_path else
+                                "Choose a video file, or drop one onto the window")
+            else:
+                self.view.clear("Choose a camera and press Start")
+
+    def _set_playback(self, on: bool) -> None:
+        for w in (self.pause_btn, self.slider):
+            w.setEnabled(on)
+        self._paused = False
+        self.pause_btn.setText("Pause")
+
+    def dragEnterEvent(self, ev) -> None:
+        if _dropped_video(ev.mimeData()) is not None:
+            ev.acceptProposedAction()
+
+    def dropEvent(self, ev) -> None:
+        path = _dropped_video(ev.mimeData())
+        if path is None:
             return
-        prev = self.settings.value("camera", "")
-        if prev and self.cam_box.findText(prev) >= 0:
-            self.cam_box.setCurrentText(prev)
-        self.statusBar().showMessage(f"{len(cams)} camera(s) found", 4000)
+        if self.worker is not None:
+            self.statusBar().showMessage("Stop the running session first, then drop the video "
+                                         "again.", 6000)
+            return
+        ev.acceptProposedAction()
+        self.set_file(path)
+
+    # ------------------------------------------------------------------ playback (files)
+    def toggle_pause(self) -> None:
+        w = self.worker
+        if w is None or not w.spec.is_file or not self.pause_btn.isEnabled():
+            return
+        self._paused = not self._paused
+        w.set_paused(self._paused)
+        self.pause_btn.setText("Resume" if self._paused else "Pause")
+        self.statusBar().showMessage("Paused - press P or Resume to continue" if self._paused
+                                     else "Playing", 4000)
+
+    def _seek_to_slider(self) -> None:
+        if self.worker is not None:
+            self.worker.seek(self.slider.value() / 10)
+            self.statusBar().showMessage(f"Jumped to {fmt_ts(self.slider.value() / 10)} - "
+                                         "analysis restarts from here", 4000)
+
+    def _slider_action(self, action: int) -> None:
+        # Clicks on the groove (page steps) seek too; dragging seeks on release.
+        if action in (QSlider.SliderAction.SliderPageStepAdd, QSlider.SliderAction.SliderPageStepSub):
+            QTimer.singleShot(0, self._seek_to_slider)
+
+    def _on_source_ready(self, start: float, end: float) -> None:
+        self.slider.setRange(int(start * 10), int(end * 10))
+        self.slider.setPageStep(100)  # 10 s
+        self.slider.setSingleStep(10)
+        self.slider.setValue(int(start * 10))
+        self.pos_lbl.setText(fmt_ts(start))
+        self.end_lbl.setText(fmt_ts(end))
+        self._set_playback(True)
+
+    def _on_stats(self, s: dict) -> None:
+        self.panel.update_stats(s)
+        if s.get("file") and not self.slider.isSliderDown():
+            self.slider.setValue(int(s["position_s"] * 10))
+            self.pos_lbl.setText(fmt_ts(s["position_s"]))
 
     # ------------------------------------------------------------------ session control
     def _style_start(self, start: bool) -> None:
@@ -791,7 +1175,8 @@ class MainWindow(QMainWindow):
             "border-radius:4px}QPushButton:disabled{background:#3a3f45;color:#8a9099}")
 
     def _set_controls(self, running: bool) -> None:
-        for w in (self.cam_box, self.res_box, self.method_box, self.lock_chk, self.rec_chk):
+        for w in (self.cam_box, self.res_box, self.method_box, self.lock_chk, self.rec_chk,
+                  self.file_btn, self.start_edit, self.end_edit, self.speed_box, self.export_chk):
             w.setEnabled(not running)
         self.settings_btn.setEnabled(running)
         self._style_start(not running)
@@ -805,15 +1190,36 @@ class MainWindow(QMainWindow):
             self.start_btn.setText("Saving...")
             self.statusBar().showMessage("Stopping...")
 
+    def _spec(self) -> SessionSpec | None:
+        """The session to start, or None (with a message) if the input is not usable."""
+        if not self.file_mode:
+            idx = self.cam_box.currentData()
+            if idx is None or idx < 0:
+                return None
+            return SessionSpec(cam_index=idx, size=RESOLUTIONS[self.res_box.currentText()])
+        if self.file_path is None:
+            if not self.choose_file():
+                return None
+        from vhr.config import check_clip, parse_time
+        start, end = self.start_edit.text().strip() or None, self.end_edit.text().strip() or None
+        try:
+            check_clip(parse_time(start), parse_time(end))
+        except ValueError as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return None
+        return SessionSpec(file=self.file_path, start=start, end=end,
+                           realtime=SPEEDS[self.speed_box.currentText()],
+                           export=self.export_chk.isChecked())
+
     def start(self) -> None:
-        idx = self.cam_box.currentData()
-        if idx is None or idx < 0:
+        spec = self._spec()
+        if spec is None:
             return
         self._save_settings()
         self.panel.reset()
-        self.view.clear("Starting camera...")
-        w = LiveWorker(idx, RESOLUTIONS[self.res_box.currentText()],
-                       self.method_box.currentText().lower(), self.lock_chk.isChecked(),
+        self.panel.set_file_mode(spec.is_file)
+        self.view.clear("Opening video..." if spec.is_file else "Starting camera...")
+        w = LiveWorker(spec, self.method_box.currentText().lower(), self.lock_chk.isChecked(),
                        self.rec_chk.isChecked(), self.mirror_chk.isChecked(), Path(OUTPUT_DIR))
         dpr = self.view.devicePixelRatioF()
         w.set_view_size(int(self.view.width() * dpr), int(self.view.height() * dpr))
@@ -821,7 +1227,8 @@ class MainWindow(QMainWindow):
         w.frame_ready.connect(self.view.set_image)
         self.view.consumed.connect(w.frame_consumed)
         w.state_ready.connect(self.panel.update_state)
-        w.stats_ready.connect(self.panel.update_stats)
+        w.stats_ready.connect(self._on_stats)
+        w.source_ready.connect(self._on_source_ready)
         w.message.connect(lambda m: self.statusBar().showMessage(m, 6000))
         w.failed.connect(self.on_failed)
         w.finished_session.connect(self.on_finished)
@@ -849,12 +1256,15 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.start_btn.setEnabled(True)
         self._set_controls(False)
-        self.view.clear("Stopped. Press Start for a new session.")
+        self._update_mode()
+        self.view.clear("Finished. Press Start to analyse again." if self.file_mode
+                        else "Stopped. Press Start for a new session.")
         if result:
             self.last_out = result["out_dir"]
             self.panel.open_btn.setEnabled(True)
             self.statusBar().showMessage(f"Report saved to {self.last_out}")
             SummaryDialog(self, result).exec()
+        self.session_finished.emit(result)
 
     def closeEvent(self, ev) -> None:
         self._save_settings()
@@ -863,6 +1273,32 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.worker.wait(30000)
         ev.accept()
+
+
+def _labeled(layout, rows) -> list[QLabel]:
+    """Add (caption, widget, *extra widgets) rows to a toolbar layout; returns the captions."""
+    captions = []
+    for caption, *widgets in rows:
+        lab = QLabel(caption)
+        lab.setStyleSheet("color:#8a9099")
+        layout.addWidget(lab)
+        for w in widgets:
+            layout.addWidget(w)
+        layout.addSpacing(8)
+        captions.append(lab)
+    return captions
+
+
+def _dropped_video(mime) -> Path | None:
+    """The first local video file in a drag-and-drop, or None."""
+    if not mime.hasUrls():
+        return None
+    for url in mime.urls():
+        if url.isLocalFile():
+            p = Path(url.toLocalFile())
+            if p.suffix.lower() in VIDEO_EXTS and p.is_file():
+                return p
+    return None
 
 
 def _warm_up() -> None:
@@ -965,18 +1401,23 @@ def _selftest(app: QApplication, win: MainWindow, seconds: float, result_path: P
     import json
     info: dict = {"errors": [], "states": 0}
 
+    def finished(r) -> None:
+        info.update(out_dir=str(r["out_dir"]) if r else None,
+                    files=sorted(r["files"]) if r else None)
+        result_path.write_text(json.dumps(info, indent=1, default=str))
+        QTimer.singleShot(200, app.quit)
+
     def begin():
         win.start()
         w = win.worker
         w.failed.connect(lambda m: info["errors"].append(m))
-        w.state_ready.connect(lambda st: info.update(states=info["states"] + 1, last_bpm=st.bpm,
-                                                     last_conf=st.confidence))
+        w.state_ready.connect(lambda st: st and info.update(
+            states=info["states"] + 1, last_bpm=st.bpm, last_conf=st.confidence))
         w.stats_ready.connect(lambda s_: info.update(stats=s_))
-        w.finished_session.connect(lambda r: (info.update(
-            out_dir=str(r["out_dir"]) if r else None,
-            files=sorted(r["files"]) if r else None),
-            result_path.write_text(json.dumps(info, indent=1, default=str)),
-            QTimer.singleShot(200, app.quit)))
+        # The window's signal, not the worker's: a lambda connected here to the worker's
+        # finished_session was never called after on_finished, even with the worker kept
+        # referenced (PySide6; cause not found).
+        win.session_finished.connect(finished)
         QTimer.singleShot(int(seconds * 1000), win.toggle)
 
     SummaryDialog.exec = lambda self: 0  # no modal dialog

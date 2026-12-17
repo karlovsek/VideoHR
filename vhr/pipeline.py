@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -13,7 +12,7 @@ import numpy as np
 from . import face as face_mod
 from . import hrv as hrv_mod
 from . import report, rppg, stress
-from .config import AnalysisConfig, safe_name
+from .config import AnalysisConfig, run_dir
 from .render import render_video
 from .video import frame_range, iter_frames, probe, resize_to_width
 
@@ -175,7 +174,7 @@ def run(cfg: AnalysisConfig, progress: ProgressCB | None = None) -> RunResult:
         raise ValueError(f"Clip too short: need at least {cfg.window_s:.0f} s of video.")
     fps = meta.fps
 
-    out_dir = Path(cfg.out_dir) / f"{safe_name(source_name)}_{datetime.now():%Y%m%d-%H%M%S}"
+    out_dir = run_dir(cfg.out_dir, source_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # ---------------------------------------------------------------- analysis pass

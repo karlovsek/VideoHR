@@ -6,6 +6,7 @@ import os
 import sys
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 if getattr(sys, "frozen", False):  # packaged app (PyInstaller): models next to the exe
@@ -43,10 +44,25 @@ def parse_time(value: str | float | int | None) -> float | None:
         raise ValueError(f"Invalid time: {value!r}")
     seconds = 0.0
     for part in parts:
-        seconds = seconds * 60 + float(part)
+        try:
+            seconds = seconds * 60 + float(part)
+        except ValueError:
+            raise ValueError(f"Invalid time {value!r}: use seconds, m:ss or h:mm:ss "
+                             "(e.g. 90, 1:30, 1:02:03).") from None
     if seconds < 0:
         raise ValueError(f"Time must be non-negative: {value!r}")
     return seconds
+
+
+def check_clip(start: float | None, end: float | None) -> None:
+    """Raise ValueError unless the clip [start, end) is non-empty (None = open end)."""
+    if start is not None and end is not None and end <= start:
+        raise ValueError("End time must be after start time.")
+
+
+def run_dir(root: Path, name: str) -> Path:
+    """Output folder of one run: <root>/<safe name>_<YYYYmmdd-HHMMSS>."""
+    return Path(root) / f"{safe_name(name)}_{datetime.now():%Y%m%d-%H%M%S}"
 
 
 @dataclass
@@ -80,8 +96,7 @@ class AnalysisConfig:
             raise ValueError("Provide exactly one input: a URL or a local file.")
         if self.method not in METHODS:
             raise ValueError(f"Unknown method {self.method!r}; choose from {METHODS}.")
-        if self.start is not None and self.end is not None and self.end <= self.start:
-            raise ValueError("End time must be after start time.")
+        check_clip(self.start, self.end)
         if not (0 < self.min_hz < self.max_hz):
             raise ValueError("Invalid frequency band.")
         if self.window_s < 4:

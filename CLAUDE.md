@@ -29,6 +29,7 @@ python -m pytest tests/test_rppg.py::test_clean_signal_bpm -q   # single test
 python analyze.py --file video.mp4 --start 1:00 --end 3:00  # HR/arousal CLI (--url for YouTube)
 python analyze.py --file video.mp4 --no-video               # reports only, ~2x faster
 python app.py                                               # Gradio UI at http://127.0.0.1:7860
+python live_app.py                                          # desktop app: webcam or saved video, live overlay
 
 python magnify.py --list                                    # magnification presets
 python magnify.py --file data/evm_ref/face.mp4 --preset face --side-by-side
@@ -73,6 +74,13 @@ Conventions:
 - NaN marks missing data in all per-frame and per-second arrays (no face, invalid ROI). Use
   `rppg.fill_gaps` and the NaN-aware helpers rather than dropping samples, so frame alignment is kept.
 - `vhr.pipeline` is imported lazily in `analyze.py`, after argument validation, to keep `--help` fast.
+
+`live_app.py` (PySide6 desktop app) runs `LiveWorker` on a frame source: `vhr.camera.Camera`
+(webcam) or `vhr.filesource.FileSource` (saved video). `FileSource` mirrors `Camera`'s interface
+(`open/start/get_all/stop`, `fps`, `size`, `messages`) but stamps frames with **video time**,
+never drops frames, and adds `pause/resume/seek` (a seek bumps `Frame.generation`, and the worker
+starts a fresh `LiveAnalyzer`). So the worker is source-agnostic. `vhr.live.LiveAnalyzer` handles
+the irregular timing and `finalize()` writes reports through `pipeline.analyze_signals`.
 
 `vhr/magnify.py` is independent of the HR pipeline. It reuses the shared helpers (`video.iter_frames`,
 `video.FFmpegWriter`, `config.safe_name`) and, for `--face-mask` / `--stabilize` / `auto_band`,

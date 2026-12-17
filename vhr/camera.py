@@ -48,8 +48,9 @@ def lock_changed_image(before_bgr: np.ndarray, after_bgr: np.ndarray) -> bool:
 @dataclass
 class Frame:
     image: np.ndarray  # BGR
-    t: float  # perf_counter at capture
+    t: float  # perf_counter at capture (camera) or video time in s (file, see filesource)
     seq: int
+    generation: int = 0  # file sources: incremented by every seek
 
 
 def list_cameras(max_probe: int = 4) -> list[tuple[int, str]]:
@@ -71,21 +72,25 @@ def list_cameras(max_probe: int = 4) -> list[tuple[int, str]]:
 
 
 class Recorder:
-    """Raw camera frames -> H.264 mp4 through ffmpeg (OpenCV mp4v fallback).
+    """Raw camera frames -> H.264 mp4 through ffmpeg (OpenCV mp4v fallback, without audio).
 
     Frames are encoded on a writer thread: a 2.7 MB pipe write per 720p frame would otherwise
-    block the capture thread long enough for the driver to drop frames."""
+    block the capture thread long enough for the driver to drop frames.
+    audio: (source path, start s, duration s) muxes that part of a source file's audio."""
 
-    def __init__(self, path: Path, w: int, h: int, fps: float, max_queue: int = 90):
+    def __init__(self, path: Path, w: int, h: int, fps: float, max_queue: int = 90,
+                 audio: tuple[Path, float, float] | None = None):
         self.path = path
         self.dropped = 0
         self._q: queue.Queue = queue.Queue(maxsize=max_queue)
         ffmpeg = shutil.which("ffmpeg")
         self._proc = self._cv = None
         if ffmpeg:
+            from .video import audio_args
             self._proc = subprocess.Popen(
                 [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
-                 "-s", f"{w}x{h}", "-r", f"{fps:.3f}", "-i", "-", "-c:v", "libx264",
+                 "-s", f"{w}x{h}", "-r", f"{fps:.3f}", "-i", "-",
+                 *(audio_args(*audio) if audio else []), "-c:v", "libx264",
                  "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p",
                  "-movflags", "+faststart", str(path)],
                 stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=w * h * 3,
@@ -95,8 +100,12 @@ class Recorder:
         self._thread = threading.Thread(target=self._run, name="recorder", daemon=True)
         self._thread.start()
 
-    def write(self, img: np.ndarray) -> None:
-        """Non-blocking: queue the frame (dropped and counted if the encoder falls behind)."""
+    def write(self, img: np.ndarray, block: bool = False) -> None:
+        """Queue the frame. Non-blocking by default (a camera cannot wait: the frame is dropped
+        and counted if the encoder falls behind); `block=True` waits instead (video files)."""
+        if block:
+            self._q.put(img)
+            return
         try:
             self._q.put_nowait(img)
         except queue.Full:

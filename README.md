@@ -71,6 +71,33 @@ python analyze.py --file video.mp4 --method chrom --no-video        # summary on
 YouTube downloads (max 720p) are cached in `data/downloads/`, so repeated runs on the same URL
 start immediately.
 
+### Live app (webcam or saved video)
+
+```powershell
+python live_app.py         # or double-click "VideoHR Live.bat"
+```
+
+A native desktop app that shows heart rate, confidence and arousal live over the video, with a
+side panel and a 2-minute trend chart. At the end of a session it writes the same reports as
+`analyze.py` (`summary.json/md`, `timeseries.csv`, `timeline.png`) and shows a summary.
+
+**Saved videos.** Choose **Video file...** as the source (last entry of the *Source* list), or drop
+a video file (`mp4`, `avi`, `mov`, `mkv`, `webm`, `wmv`) onto the window. Then:
+
+- **Start / End** (optional): clip in seconds, `mm:ss` or `hh:mm:ss`, as with `--start/--end`.
+- **Speed**: *Real time* plays the video like a player (it slows down if the computer cannot keep
+  up; frames are never skipped). *As fast as possible* gives the same result sooner.
+- **Save annotated video**: writes `annotated.mp4` with the overlay on every frame and the
+  original audio.
+- **Pause** (button or `P`) and the **position slider** under the video. A jump restarts the
+  analysis from the new position, and the report covers the part played since the last jump.
+- At the end of the video (or on *Stop*) the reports are written to
+  `output/<video name>_<timestamp>/`, with times referring to the source video.
+
+The heart rate matches `analyze.py` on the same clip (live 0:20-1:20 of a test video: median
+difference 0.2 BPM on reliable seconds). Compression limits rPPG on saved videos (see
+Limitations).
+
 ## Video magnification (MIT EVM and phase-based)
 
 A second tool reveals invisible changes in a video: the **pulse colour** of a face

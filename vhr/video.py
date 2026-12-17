@@ -83,6 +83,13 @@ def resize_to_width(frame: np.ndarray, width: int | None) -> tuple[np.ndarray, f
     return cv2.resize(frame, (width, int(round(h * scale))), interpolation=cv2.INTER_AREA), scale
 
 
+def audio_args(src: str | Path, start_s: float, dur_s: float) -> list[str]:
+    """ffmpeg arguments that add the audio of `src` [start_s, start_s + dur_s) as a second
+    input to a video arriving as input 0 (none if the source has no audio track)."""
+    return ["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}", "-i", str(src),
+            "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "128k", "-shortest"]
+
+
 class FFmpegWriter:
     """Pipe raw frames into ffmpeg as browser-playable H.264 (optionally muxing the audio of a
     source clip); falls back to OpenCV mp4v without audio when ffmpeg is missing.
@@ -103,9 +110,7 @@ class FFmpegWriter:
         cmd = [ff, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix_fmt,
                "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "-"]
         if audio:
-            src, start_s, dur_s = audio
-            cmd += ["-ss", f"{start_s:.3f}", "-t", f"{dur_s:.3f}", "-i", str(src),
-                    "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "128k", "-shortest"]
+            cmd += audio_args(*audio)
         cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(self.path)]
         self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
