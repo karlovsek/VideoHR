@@ -87,3 +87,40 @@ def test_finalize_writes_reports(tmp_path):
     assert abs(summary["bpm_mean"] - 72) <= 3
     header = files["csv"].read_text(encoding="utf-8").splitlines()[0]
     assert "bpm_live" in header and "arousal_live" in header
+
+
+def test_voice_and_expression_channels(tmp_path):
+    from vhr import audio
+    from vhr.face import EXPR_NAMES
+    times = jittered_times(40)
+    rng = np.random.default_rng(2)
+    t_audio = np.arange(int(41 * audio.SR)) / audio.SR
+    speak = (t_audio % 2) < 1.2  # talking in bursts
+    x = np.where(speak, 0.2 * np.sin(2 * np.pi * 160 * t_audio), 0) + 1e-4 * rng.standard_normal(len(t_audio))
+    buf = audio.AudioBuffer.from_array((x * 32767).astype(np.int16), 0.0)
+    an = live.LiveAnalyzer("pos", calibration_s=20)
+    an.audio = buf
+    smile = EXPR_NAMES.index("smile")
+    jaw = EXPR_NAMES.index("jaw_open")
+    states, next_tick = [], 0.0
+    for t in times:
+        m = measure(t, 72.0, rng)
+        m.expr = np.zeros(len(EXPR_NAMES))
+        m.expr[smile] = 0.6
+        m.expr[jaw] = 0.4 if (t % 2) < 1.2 and (t * 8) % 1 < 0.5 else 0.0  # jaw moves with speech
+        an.add(float(t), m)
+        if t >= next_tick:
+            st = an.tick()
+            if st is not None:
+                states.append(st)
+            next_tick = t + 1.0
+    last = states[-1]
+    assert last.expression == "smile"
+    assert abs(last.f0_hz - 160) < 8 and 0.3 < last.speech_frac < 0.9
+    assert last.voice.startswith(("speaking", "other speaker"))
+    summary, md, files = an.finalize(tmp_path)
+    header = files["csv"].read_text(encoding="utf-8").splitlines()[0]
+    for col in ("expr_smile", "speech_frac", "f0_hz", "resp_rate", "voice", "expression"):
+        assert col in header
+    assert summary["voice"]["speech_pct"] > 20 and "Voice" in md
+    assert summary["expression_pct"]["smile"] > 90

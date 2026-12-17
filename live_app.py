@@ -9,6 +9,8 @@ Threads
 -------
 source thread      camera: cv2.VideoCapture (DirectShow) -> timestamped frame queue (+ recording)
                    file: decode -> frame queue, paced to real time or as fast as possible
+audio              camera: microphone (PortAudio callback) -> AudioBuffer, same clock as frames
+                   file: the video's audio track, decoded once in a background thread
 processing thread  FaceTracker on every frame -> LiveAnalyzer.add; tick() once per second;
                    overlay drawn on the newest frame only (file export: on every frame)
 UI thread (Qt)     paints the newest frame and the side panel; never blocks on analysis
@@ -183,6 +185,7 @@ class SessionSpec:
     end: str | None = None
     realtime: bool = True
     export: bool = False  # file only: save annotated.mp4 with the source audio
+    mic: int | None = None  # camera only: microphone device index (None = no voice analysis)
 
     @property
     def is_file(self) -> bool:
@@ -263,6 +266,10 @@ class LiveWorker(QThread):
         return Camera(sp.cam_index, *sp.size)
 
     def run(self) -> None:  # noqa: C901 - linear session flow
+        import cv2
+
+        from vhr import audio as audio_mod
+        from vhr import resp
         from vhr.camera import Recorder
         from vhr.config import run_dir
         from vhr.face import FaceTracker
@@ -329,6 +336,32 @@ class LiveWorker(QThread):
         writer = None  # file export: Recorder of annotated frames (+ source audio)
         export_path = out_dir / "annotated.mp4"
         reached_end = False
+        prev_gray = None  # previous analysis frame (grey) for the chest-motion optical flow
+
+        # ---- audio for the voice channel: the file's own track, or the microphone
+        audio: dict = {}  # "buf": AudioBuffer once available
+        mic = None
+        audio_src = "none"
+        if file:
+            def load_audio():
+                buf = audio_mod.load_file_audio(sp.file, cam.start_time, cam.end_time)
+                if buf is None:
+                    self.message.emit("The video has no audio track - voice is not analysed")
+                else:
+                    audio["buf"] = buf
+            threading.Thread(target=load_audio, name="audio-load", daemon=True).start()
+            audio_src = "video audio track"
+        elif sp.mic is not None:
+            buf = audio_mod.AudioBuffer()
+            wav = out_dir / "microphone.wav" if self.record else None
+            mic = audio_mod.Microphone(sp.mic, buf, wav)
+            try:
+                mic.start()
+                audio["buf"] = buf
+                audio_src = "microphone"
+            except RuntimeError as exc:
+                mic = None
+                self.message.emit(f"{exc} - continuing without voice")
 
         def tick(t_now: float) -> None:
             nonlocal tick_ms
@@ -361,10 +394,16 @@ class LiveWorker(QThread):
                     continue
                 if t0 is None:
                     t0 = frames[0].t
+                    if "buf" in audio and not file:
+                        audio["buf"].offset = t0  # mic stamps perf_counter, analysis t = f.t - t0
+                if "buf" in audio and seg.analyzer.audio is None:
+                    seg.analyzer.audio = audio["buf"]
                 for f in frames:  # every frame feeds the signal
                     if f.generation != generation:  # seek: start a fresh analysis
                         generation = f.generation
                         seg = _Segment(self.method)
+                        seg.analyzer.audio = audio.get("buf")
+                        prev_gray = None
                         tracker.reset()
                         close_writer(discard=True)
                         speed_pts.clear()
@@ -377,7 +416,12 @@ class LiveWorker(QThread):
                     det, _ = resize_to_width(small, dw)
                     t = f.t - t0
                     seg.last_m = tracker.process(small, det, int(t * 1000))
-                    seg.analyzer.add(t, seg.last_m)
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                    chest = (resp.chest_motion(prev_gray, gray, seg.last_m.bbox)
+                             if seg.last_m is not None and prev_gray is not None
+                             and prev_gray.shape == gray.shape else math.nan)
+                    prev_gray = gray
+                    seg.analyzer.add(t, seg.last_m, chest)
                     if seg.t_first is None:
                         seg.t_first = t
                     now = time.perf_counter()
@@ -442,6 +486,8 @@ class LiveWorker(QThread):
         except Exception as exc:  # noqa: BLE001 - keep the app alive, report the error
             self.failed.emit(f"Processing error: {exc}")
         finally:
+            if mic is not None:
+                mic.stop()
             cam.stop()
             tracker.close()
             self.camera = None
@@ -469,9 +515,17 @@ class LiveWorker(QThread):
                             "resolution": f"{cam.size[0]}x{cam.size[1]}",
                             "frames_dropped": cam.dropped}
                     title = None
+                meta["audio_source"] = audio_src if "buf" in audio else "none"
                 summary, md, files = analyzer.finalize(out_dir, meta, title=title)
-                if self.record and (out_dir / "recording.mp4").exists():
-                    files["recording"] = out_dir / "recording.mp4"
+                rec = out_dir / "recording.mp4"
+                if self.record and rec.exists():
+                    files["recording"] = rec
+                    wav = out_dir / "microphone.wav"
+                    if mic is not None and mic.t_first is not None and cam.record_t0 is not None:
+                        if audio_mod.mux_audio(rec, wav, mic.t_first - cam.record_t0):
+                            wav.unlink(missing_ok=True)
+                        else:
+                            files["microphone"] = wav
                 if export_path.exists():
                     files["annotated"] = export_path
                 result = {"out_dir": out_dir, "summary_md": md, "files": files}
@@ -708,7 +762,8 @@ class SidePanel(QFrame):
         self.vals: dict[str, QLabel] = {}
         self.names: dict[str, QLabel] = {}
         items = [("rmssd", "HRV (RMSSD)"), ("blink", "Blink rate"), ("motion", "Head motion"),
-                 ("face", "Face visible"), ("cam", "Camera"), ("proc", "Processing"),
+                 ("face", "Face visible"), ("resp", "Breathing (exp.)"), ("voice", "Voice"),
+                 ("expr", "Expression"), ("cam", "Camera"), ("proc", "Processing"),
                  ("lat", "Latency"), ("drop", "Dropped frames"), ("time", "Session")]
         for i, (k, name) in enumerate(items):
             self.names[k] = small(name)
@@ -787,6 +842,13 @@ class SidePanel(QFrame):
         self.vals["blink"].setText(fmt(st.blink_rate, ".0f", " /min"))
         self.vals["motion"].setText(fmt(st.motion, ".2f"))
         self.vals["face"].setText(fmt(100 * st.face_ratio, ".0f", " %"))
+        resp_ok = st.resp_conf >= 40 and math.isfinite(st.resp_rate)
+        self.vals["resp"].setText(fmt(st.resp_rate, ".0f", " /min") if resp_ok else "--")
+        self.vals["resp"].setToolTip("Experimental, not validated. Shown only when chest and "
+                                     "head motion give a clear, consistent rhythm "
+                                     f"(confidence {st.resp_conf:.0f} %).")
+        self.vals["voice"].setText(st.voice or "no audio")
+        self.vals["expr"].setText(st.expression or "--")
 
     def update_stats(self, s: dict) -> None:
         self.vals["proc"].setText(f"{s['proc_fps']:.1f} fps")
@@ -877,6 +939,11 @@ class MainWindow(QMainWindow):
                                 "(you can also drop a video onto the window)")
         self.res_box = QComboBox()
         self.res_box.addItems(list(RESOLUTIONS))
+        self.mic_box = QComboBox()
+        self.mic_box.setMinimumWidth(150)
+        self.mic_box.setToolTip("Microphone for the voice channel (pitch, loudness, who is "
+                                "speaking). Audio is analysed in memory only; it is saved only "
+                                "with 'Save recording'. Video files use their own audio track.")
         self.method_box = QComboBox()
         for i, m in enumerate(METHODS):
             self.method_box.addItem(m.upper())
@@ -901,8 +968,9 @@ class MainWindow(QMainWindow):
         self.start_btn.setMinimumWidth(110)
         self._style_start(True)
         labels = _labeled(bl, [("Source", self.cam_box), ("Resolution", self.res_box),
+                               ("Mic", self.mic_box),
                                ("Method", self.method_box, self.method_help_btn)])
-        self._res_label = labels[1]
+        self._res_label, self._mic_label = labels[1], labels[2]
         for w in (self.lock_chk, self.mirror_chk, self.rec_chk):
             bl.addWidget(w)
         bl.addStretch()
@@ -998,6 +1066,7 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self._update_mode()
         QTimer.singleShot(0, self.refresh_cameras)
+        QTimer.singleShot(0, self.refresh_microphones)
         # Import the heavy modules (MediaPipe, SciPy, Matplotlib) while the user picks a camera.
         threading.Thread(target=_warm_up, daemon=True).start()
 
@@ -1030,6 +1099,19 @@ class MainWindow(QMainWindow):
         s.setValue("mirror", self.mirror_chk.isChecked())
         s.setValue("file_speed", self.speed_box.currentText())
         s.setValue("file_export", self.export_chk.isChecked())
+        s.setValue("microphone", self.mic_box.currentText())
+
+    def refresh_microphones(self) -> None:
+        from vhr.audio import list_microphones
+        self.mic_box.clear()
+        self.mic_box.addItem("Off", -1)
+        for idx, name in list_microphones():
+            self.mic_box.addItem(name, idx)
+        prev = self.settings.value("microphone", "")
+        if prev and self.mic_box.findText(prev) >= 0:
+            self.mic_box.setCurrentText(prev)
+        elif self.mic_box.count() > 1:
+            self.mic_box.setCurrentIndex(1)
 
     def refresh_cameras(self) -> None:
         from vhr.camera import list_cameras
@@ -1091,8 +1173,8 @@ class MainWindow(QMainWindow):
 
     def _update_mode(self) -> None:
         file = self.file_mode
-        for w in (self.res_box, self._res_label, self.lock_chk, self.mirror_chk, self.rec_chk,
-                  self.settings_btn):
+        for w in (self.res_box, self._res_label, self.mic_box, self._mic_label, self.lock_chk,
+                  self.mirror_chk, self.rec_chk, self.settings_btn):
             w.setVisible(not file)
         self.file_bar.setVisible(file)
         self.play_bar.setVisible(file)
@@ -1175,8 +1257,8 @@ class MainWindow(QMainWindow):
             "border-radius:4px}QPushButton:disabled{background:#3a3f45;color:#8a9099}")
 
     def _set_controls(self, running: bool) -> None:
-        for w in (self.cam_box, self.res_box, self.method_box, self.lock_chk, self.rec_chk,
-                  self.file_btn, self.start_edit, self.end_edit, self.speed_box, self.export_chk):
+        for w in (self.cam_box, self.res_box, self.mic_box, self.method_box, self.lock_chk,
+                  self.rec_chk, self.file_btn, self.start_edit, self.end_edit, self.speed_box, self.export_chk):
             w.setEnabled(not running)
         self.settings_btn.setEnabled(running)
         self._style_start(not running)
@@ -1196,7 +1278,9 @@ class MainWindow(QMainWindow):
             idx = self.cam_box.currentData()
             if idx is None or idx < 0:
                 return None
-            return SessionSpec(cam_index=idx, size=RESOLUTIONS[self.res_box.currentText()])
+            mic = self.mic_box.currentData()
+            return SessionSpec(cam_index=idx, size=RESOLUTIONS[self.res_box.currentText()],
+                               mic=mic if mic is not None and mic >= 0 else None)
         if self.file_path is None:
             if not self.choose_file():
                 return None

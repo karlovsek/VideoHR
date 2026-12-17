@@ -98,6 +98,24 @@ The heart rate matches `analyze.py` on the same clip (live 0:20-1:20 of a test v
 difference 0.2 BPM on reliable seconds). Compression limits rPPG on saved videos (see
 Limitations).
 
+**Voice, facial expression and breathing (desktop app only).** The side panel, the overlay and the
+session report add three channels that the web app and `analyze.py` do not have:
+
+- **Voice**: pitch (Hz), loudness, speech share and syllable rate. A webcam session uses the
+  microphone chosen under **Mic** (or *Off*); a saved video uses its own audio track. The app also
+  checks whether the **tracked face is the one speaking** (its jaw movement follows the loudness):
+  the panel shows *speaking 180 Hz*, *other speaker* (someone off-screen, e.g. a reporter) or
+  *silent*. While the tracked person speaks, pitch and loudness feed the arousal score (weight 15 %).
+  Audio is analysed in memory only. It is saved only with **Save recording**, then muxed into
+  `recording.mp4`. Audio survives video compression much better than the pulse colour does.
+- **Facial expression**: *smile*, *frown*, *brow raise*, *lip press*, *gaze away* or *eyes closed*,
+  from the MediaPipe blendshapes. These describe facial movements, **not emotions**, and they do not
+  enter the arousal score.
+- **Breathing (experimental, unvalidated)**: breaths per minute from chest/shoulder motion below
+  the face and from head bob. Shown only when both give a clear, consistent rhythm. Talking breaks
+  the rhythm, and on compressed YouTube clips the motion is usually too weak (no reliable seconds
+  in our tests), so expect "--" there. A webcam with the shoulders in view is the intended use.
+
 ## Video magnification (MIT EVM and phase-based)
 
 A second tool reveals invisible changes in a video: the **pulse colour** of a face

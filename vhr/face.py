@@ -92,6 +92,25 @@ def ensure_models() -> tuple[Path, Path]:
             ensure_file(YUNET_URL, YUNET_PATH, 100_000))
 
 
+# Facial expression channels (MediaPipe blendshapes, left/right averaged). Descriptive only:
+# they describe facial movements, not emotions (docs/RESEARCH.md).
+EXPR_NAMES = ("smile", "frown", "brow_raise", "lip_press", "jaw_open", "squint", "gaze_away")
+_EXPR_PAIRS = {"smile": "mouthSmile", "frown": "browDown", "lip_press": "mouthPress",
+               "squint": "eyeSquint"}
+_GAZE = ("eyeLookOut", "eyeLookIn", "eyeLookUp", "eyeLookDown")
+
+
+def expression_vector(scores: dict[str, float]) -> np.ndarray:
+    """Blendshape name -> score dict to the EXPR_NAMES vector (0..1)."""
+    def lr(base):
+        return 0.5 * (scores.get(base + "Left", 0.0) + scores.get(base + "Right", 0.0))
+    v = {k: lr(b) for k, b in _EXPR_PAIRS.items()}
+    v["brow_raise"] = scores.get("browInnerUp", 0.0)
+    v["jaw_open"] = scores.get("jawOpen", 0.0)
+    v["gaze_away"] = max(lr(g) for g in _GAZE)
+    return np.array([v[k] for k in EXPR_NAMES])
+
+
 @dataclass
 class FrameMeasure:
     """Measurements for one frame. Coordinates are normalized to [0, 1]."""
@@ -101,6 +120,7 @@ class FrameMeasure:
     blink: float  # 0..1 mean eye-blink blendshape (NaN if disabled)
     pose: np.ndarray  # (5,) nose_x, nose_y (face widths), yaw, pitch, roll (deg)
     landmarks: np.ndarray | None = None  # (478, 2) all normalized landmarks
+    expr: np.ndarray | None = None  # (len(EXPR_NAMES),) expression channels, None if disabled
 
 
 def _euler_from_matrix(m: np.ndarray) -> tuple[float, float, float]:
@@ -325,9 +345,11 @@ class FaceTracker:
         polys = np.concatenate([pts[idx] for idx in ROIS.values()])
 
         blink = math.nan
+        expr = None
         if self.blinks and res.face_blendshapes:
             scores = {c.category_name: c.score for c in res.face_blendshapes[0]}
             blink = 0.5 * (scores.get("eyeBlinkLeft", 0.0) + scores.get("eyeBlinkRight", 0.0))
+            expr = expression_vector(scores)
 
         face_w = max(np.linalg.norm(px[FACE_RIGHT] - px[FACE_LEFT]), 1.0)
         nose = px[NOSE_TIP] / face_w
@@ -337,4 +359,4 @@ class FaceTracker:
         pose = np.array([nose[0], nose[1], yaw, pitch, roll])
 
         return FrameMeasure(rgb=means, bbox=bbox, polys=polys, blink=blink, pose=pose,
-                            landmarks=pts)
+                            landmarks=pts, expr=expr)

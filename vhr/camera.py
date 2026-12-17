@@ -150,6 +150,7 @@ class Camera(threading.Thread):
         self._cmds: queue.Queue = queue.Queue()
         self._running = threading.Event()
         self._recorder: Recorder | None = None
+        self.record_t0: float | None = None  # perf_counter of the first recorded frame
         self.size = (0, 0)
         self.nominal_fps = fps
         self.dropped = 0
@@ -226,6 +227,8 @@ class Camera(threading.Thread):
                 self._q.append(Frame(img, t, self._seq))
                 self._cv.notify()
             if self._recorder:
+                if self.record_t0 is None:
+                    self.record_t0 = t
                 self._recorder.write(img)
         with self._cv:
             self._cv.notify_all()

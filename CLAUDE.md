@@ -79,6 +79,15 @@ Conventions:
   `rppg.fill_gaps` and the NaN-aware helpers rather than dropping samples, so frame alignment is kept.
 - `vhr.pipeline` is imported lazily in `analyze.py`, after argument validation, to keep `--help` fast.
 
+Desktop-only channels (not in the web app / `analyze.py`, by design): `vhr/audio.py` (voice from
+the microphone or the file's audio track: pitch, loudness, speech, and whether the tracked face
+speaks), `face.expression_vector` (blendshapes: smile, frown, ...; descriptive, not emotions) and
+`vhr/resp.py` (breathing from chest optical flow + head bob, experimental). `LiveAnalyzer` computes
+them per tick and `live.session_extras` computes them for the report. Shared modules only take
+optional, default-off additions for them (`stress.arousal(voice=None)`,
+`pipeline.analyze_signals(voice=None)`, extra `render.Overlay` keys), so the web output stays
+unchanged.
+
 `live_app.py` (PySide6 desktop app) runs `LiveWorker` on a frame source: `vhr.camera.Camera`
 (webcam) or `vhr.filesource.FileSource` (saved video). `FileSource` mirrors `Camera`'s interface
 (`open/start/get_all/stop`, `fps`, `size`, `messages`) but stamps frames with **video time**,

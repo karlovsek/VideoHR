@@ -82,13 +82,16 @@ class SignalResult:
 def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pose: np.ndarray,
                     fps: float, method: str = "pos", min_hz: float = 0.7, max_hz: float = 3.5,
                     window_s: float = 10.0, step_s: float = 1.0,
-                    blinks: bool = True, static: np.ndarray | None = None) -> SignalResult:
+                    blinks: bool = True, static: np.ndarray | None = None,
+                    voice: np.ndarray | None = None) -> SignalResult:
     """Per-frame measurements on a uniform time grid -> HR, HRV, blinks, confidence, arousal.
 
     rgb (N, R, 3) mean skin colour per ROI (NaN = not measured), face_on (N,) bool,
     blink (N,) blendshape score, pose (N, 5). static (N,) optional share of bit-identical skin-ROI
     pixels vs the previous frame (video.identical_fraction; None for camera input, which is not
-    inter-frame compressed). Shared by file analysis and live sessions.
+    inter-frame compressed). voice (n_seconds, 2) optional per-second F0 (semitones) and
+    loudness while the subject speaks, for the arousal voice component (desktop app only; must
+    be on this function's per-second grid). Shared by file analysis and live sessions.
     """
     n, R = rgb.shape[:2]
     valid = np.all(np.isfinite(rgb), axis=2)  # (n, R)
@@ -117,7 +120,10 @@ def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pos
                 else np.full(len(t), np.nan))
     reasons = stress.limiting_factor(comps, conf, static_s if static is not None else None)
     rmssd_trusted = np.where(conf >= stress.RELIABLE_CONF, hv.rmssd, np.nan)
-    aro = stress.arousal(hr.bpm, conf, rmssd_trusted, brate if blinks else None, motion_s)
+    if voice is not None and len(voice) != len(t):
+        raise ValueError("voice must have one row per second of the analysis grid")
+    aro = stress.arousal(hr.bpm, conf, rmssd_trusted, brate if blinks else None, motion_s,
+                         voice=voice)
 
     series = {
         "time_s": t,

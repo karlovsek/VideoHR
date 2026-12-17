@@ -12,6 +12,10 @@ score is shown. After that, each new second is scored against everything seen so
 
 `finalize()` resamples the whole session and runs `pipeline.analyze_signals` on it, so the
 saved reports are computed exactly like the reports of a video file.
+
+Desktop-only channels (not in the file pipeline / web app): facial expression (blendshapes),
+voice (from `audio`, an `vhr.audio.AudioBuffer` on the analysis time axis: the microphone for a
+webcam, the file's own track for a saved video) and breathing (EXPERIMENTAL, `vhr.resp`).
 """
 
 from __future__ import annotations
@@ -22,15 +26,24 @@ from pathlib import Path
 
 import numpy as np
 
+from . import audio as audio_mod
 from . import hrv as hrv_mod
+from . import resp as resp_mod
 from . import rppg, stress
-from .face import ROI_NAMES, FrameMeasure
+from .face import EXPR_NAMES, ROI_NAMES, FrameMeasure
 
 LIVE_FS = 30.0  # uniform analysis grid (Hz)
 MAX_GAP_S = 0.25  # longer gaps between samples count as missing data
 HISTORY_S = 34.0  # trailing span for HRV and blink rate (30 s window + filter margin)
 CALIBRATION_S = 60  # reliable seconds before arousal is scored
 MIN_FPS = 15.0  # below this the effective frame rate is too low for rPPG
+VOICE_WINDOW_S = 5.0  # voice statistics and speaker attribution window
+EXPR_WINDOW_S = 2.0  # expression averaging window
+# An expression is named when its blendshape mean exceeds the threshold (squint and jaw_open
+# are not named: squint has a high resting level, jaw_open is speech).
+EXPR_SHOW = {"smile": 0.3, "frown": 0.3, "brow_raise": 0.3, "lip_press": 0.4, "gaze_away": 0.5}
+EYES_CLOSED = 0.6  # mean blink score above which gaze is not interpretable
+_J = EXPR_NAMES.index("jaw_open")
 
 
 @dataclass
@@ -50,6 +63,15 @@ class LiveState:
     face_ratio: float
     input_fps: float  # measurements per second over the analysis window
     low_fps: bool
+    # desktop-only channels (NaN / "" when unavailable)
+    resp_rate: float = float("nan")  # breaths/min, EXPERIMENTAL
+    resp_conf: float = 0.0
+    speech_frac: float = float("nan")
+    subject_speaking: bool = False
+    f0_hz: float = float("nan")
+    loudness_db: float = float("nan")
+    voice: str = ""  # "speaking 180 Hz" | "other speaker" | "silent" | "" (no audio)
+    expression: str = ""  # strongest named expression, "neutral", "eyes closed" or ""
 
 
 class _Samples:
@@ -62,25 +84,30 @@ class _Samples:
         self.face = np.zeros(cap, bool)
         self.blink = np.full(cap, np.nan)
         self.pose = np.full((cap, 5), np.nan)
+        self.expr = np.full((cap, len(EXPR_NAMES)), np.nan)
+        self.chest = np.full(cap, np.nan)
 
     def _grow(self) -> None:
         cap = 2 * len(self.t)
-        for name in ("t", "rgb", "face", "blink", "pose"):
+        for name in ("t", "rgb", "face", "blink", "pose", "expr", "chest"):
             old = getattr(self, name)
             new = np.full((cap,) + old.shape[1:], np.nan if old.dtype != bool else False,
                           dtype=old.dtype)
             new[:self.n] = old[:self.n]
             setattr(self, name, new)
 
-    def append(self, t: float, m: FrameMeasure | None) -> None:
+    def append(self, t: float, m: FrameMeasure | None, chest: float = np.nan) -> None:
         if self.n == len(self.t):
             self._grow()
         i = self.n
         self.t[i] = t
         if m is not None:
             self.rgb[i], self.face[i], self.blink[i], self.pose[i] = m.rgb, True, m.blink, m.pose
+            self.expr[i] = m.expr if m.expr is not None else np.nan
         else:
             self.rgb[i], self.face[i], self.blink[i], self.pose[i] = np.nan, False, np.nan, np.nan
+            self.expr[i] = np.nan
+        self.chest[i] = chest
         self.n += 1
 
     def since(self, t0: float) -> slice:
@@ -151,16 +178,20 @@ class LiveAnalyzer:
         self._prev_f: float | None = None
         self.hist: dict[str, list] = {k: [] for k in (
             "t", "bpm", "bpm_raw", "snr", "conf", "rmssd", "sdnn", "blink_rate", "motion",
-            "face_ratio", "arousal", "label", "roi_bpm", "roi_snr")}
+            "face_ratio", "arousal", "label", "roi_bpm", "roi_snr",
+            "resp_rate", "resp_conf", "speech_frac", "speaking", "f0_hz", "loudness_db",
+            "voice", "expression")}
+        self.audio: audio_mod.AudioBuffer | None = None  # set by the app when audio exists
         self.recent_boxes: deque[np.ndarray] = deque(maxlen=300)
         self.last: LiveState | None = None
 
     # ------------------------------------------------------------------ input
-    def add(self, t: float, m: FrameMeasure | None) -> None:
-        """One processed frame at capture time `t` (s since session start, increasing)."""
+    def add(self, t: float, m: FrameMeasure | None, chest: float = np.nan) -> None:
+        """One processed frame at capture time `t` (s since session start, increasing).
+        `chest`: vertical chest/shoulder flow for breathing (`resp.chest_motion`), optional."""
         if self.samples.n and t <= self.samples.t[self.samples.n - 1]:
             return  # out of order or duplicate
-        self.samples.append(t, m)
+        self.samples.append(t, m, chest)
         if m is not None:
             self.recent_boxes.append(m.bbox)
 
@@ -184,7 +215,9 @@ class LiveAnalyzer:
         face = resample_face(ts, s.face[sl], grid)
         blink = resample(ts, s.blink[sl][:, None], grid)[:, 0]
         pose = resample(ts, s.pose[sl], grid)
-        return grid, rgb, face, blink, pose, len(ts)
+        expr = resample(ts, s.expr[sl], grid)
+        chest = resample(ts, s.chest[sl][:, None], grid)[:, 0]
+        return grid, rgb, face, blink, pose, expr, chest, len(ts)
 
     # ------------------------------------------------------------------ per-second update
     def tick(self) -> LiveState | None:
@@ -196,7 +229,7 @@ class LiveAnalyzer:
         s = self.samples
         t1 = float(s.t[s.n - 1])
         span = min(HISTORY_S, t1 - float(s.t[0]))
-        grid, rgb, face, blink, pose, n_raw = self._grid_arrays(t1 - span, t1)
+        grid, rgb, face, blink, pose, expr, chest, n_raw = self._grid_arrays(t1 - span, t1)
         W = min(int(round(self.window_s * LIVE_FS)), len(grid))
         R = rgb.shape[1]
 
@@ -242,9 +275,12 @@ class LiveAnalyzer:
             brate = float(hrv_mod.blink_rate(onsets, face, LIVE_FS, np.array([span]),
                                              window_s=60.0)[0])
 
+        ex = self._extras(grid, expr, blink, chest, pose)
+
         for k, v in (("t", t1), ("bpm", bpm), ("snr", snr), ("conf", conf), ("rmssd", rmssd),
                      ("sdnn", sdnn), ("blink_rate", brate), ("motion", motion_s),
-                     ("face_ratio", face_ratio), ("roi_bpm", roi_bpm), ("roi_snr", roi_snr)):
+                     ("face_ratio", face_ratio), ("roi_bpm", roi_bpm), ("roi_snr", roi_snr),
+                     *ex.items()):
             h[k].append(v)
 
         # Arousal against the expanding baseline (everything seen so far).
@@ -254,7 +290,7 @@ class LiveAnalyzer:
         rmssd_trusted = np.where(rel, np.array(h["rmssd"]), np.nan)
         aro = stress.arousal(np.array(h["bpm"]), conf_h, rmssd_trusted,
                              np.array(h["blink_rate"]) if self.blinks else None,
-                             np.array(h["motion"]))
+                             np.array(h["motion"]), voice=self._voice_matrix())
         if calib < 1.0:
             score, label = np.nan, ("Calibrating" if conf >= stress.RELIABLE_CONF else "Unreliable")
         else:
@@ -267,8 +303,56 @@ class LiveAnalyzer:
         self.last = LiveState(
             t=t1, bpm=bpm, bpm_raw=bpm_raw, snr_db=snr, confidence=conf, arousal=score,
             label=label, calibration=calib, rmssd_ms=rmssd, blink_rate=brate, motion=motion_s,
-            face_ratio=face_ratio, input_fps=in_fps, low_fps=in_fps < MIN_FPS)
+            face_ratio=face_ratio, input_fps=in_fps, low_fps=in_fps < MIN_FPS,
+            resp_rate=ex["resp_rate"], resp_conf=ex["resp_conf"], speech_frac=ex["speech_frac"],
+            subject_speaking=ex["speaking"], f0_hz=ex["f0_hz"], loudness_db=ex["loudness_db"],
+            voice=ex["voice"], expression=ex["expression"])
         return self.last
+
+    # ------------------------------------------------------------------ desktop-only channels
+    def _extras(self, grid, expr, blink, chest, pose) -> dict:
+        """Expression, voice and breathing for the newest second (trailing windows)."""
+        t1 = float(grid[-1])
+        k_ex = int(EXPR_WINDOW_S * LIVE_FS)
+        expr_label = expression_label(expr[-k_ex:], blink[-k_ex:])
+
+        nan = float("nan")
+        v = {"speech_frac": nan, "f0_hz": nan, "loudness_db": nan, "speaking": False, "voice": ""}
+        span_speech = 0.0
+        if self.audio is not None:
+            x, xt = self.audio.window(float(grid[0]), t1)
+            if len(x) >= audio_mod.SR:
+                db = audio_mod.loudness_db(x)
+                floor = audio_mod.noise_floor(db)
+                a = max(int((t1 - VOICE_WINDOW_S - xt) * audio_mod.SR), 0)
+                vf = audio_mod.voice_frames(x[a:], xt + a / audio_mod.SR, floor)
+                st = audio_mod.summarize(vf, t1 - VOICE_WINDOW_S, t1 + 1e-6)
+                k_v = int(VOICE_WINDOW_S * LIVE_FS)
+                r = audio_mod.speaking_correlation(expr[-k_v:, _J], audio_mod.loudness_on_grid(
+                    vf, grid[-k_v:]), LIVE_FS)
+                v.update(st)
+                v["speaking"] = speaking = bool(
+                    np.isfinite(st["speech_frac"]) and st["speech_frac"] > audio_mod.SPEAK_FRAC
+                    and np.isfinite(r) and r > audio_mod.R_SPEAK)
+                v["voice"] = voice_label(st, speaking)
+                span_speech = float(np.mean((db > floor + audio_mod.SPEECH_DB)
+                                            & (db > audio_mod.MIN_SPEECH_DBFS)))
+                v.pop("syllable_rate", None)
+        rate, rconf = resp_mod.estimate_resp(chest, pose[:, 1], LIVE_FS, span_speech)
+        return {"resp_rate": rate, "resp_conf": rconf, "speech_frac": v["speech_frac"],
+                "speaking": v["speaking"], "f0_hz": v["f0_hz"], "loudness_db": v["loudness_db"],
+                "voice": v["voice"], "expression": expr_label}
+
+    def _voice_matrix(self) -> np.ndarray | None:
+        """(n, 2) F0 semitones and loudness while the subject speaks (NaN otherwise), for
+        the arousal voice component. None without audio (original arousal weights)."""
+        if self.audio is None:
+            return None
+        h = self.hist
+        sp = np.array(h["speaking"], bool)
+        f0 = np.where(sp, audio_mod.f0_semitones(np.array(h["f0_hz"], float)), np.nan)
+        ld = np.where(sp, np.array(h["loudness_db"], float), np.nan)
+        return np.stack([f0, ld], 1)
 
     def _smooth(self, bpm_raw: float, kernel: int = 5, max_jump: float = 12.0) -> float:
         """Causal version of `rppg.smooth_track`: median of the last `kernel` raw estimates,
@@ -289,7 +373,10 @@ class LiveAnalyzer:
         boxes = np.array(self.recent_boxes) if self.recent_boxes else np.zeros((0, 4))
         return {"t": np.array(h["t"], float), "bpm": np.array(h["bpm"], float),
                 "conf": np.array(h["conf"], float), "arousal": np.array(h["arousal"], float),
-                "labels": list(h["label"]), "bbox": boxes, "face": np.ones(len(boxes), bool)}
+                "labels": list(h["label"]), "bbox": boxes, "face": np.ones(len(boxes), bool),
+                "resp": np.array(h["resp_rate"], float),
+                "resp_conf": np.array(h["resp_conf"], float),
+                "voice": list(h["voice"]), "expr_top": list(h["expression"])}
 
     # ------------------------------------------------------------------ session end
     def finalize(self, out_dir: Path, meta: dict | None = None, title: str | None = None):
@@ -310,8 +397,14 @@ class LiveAnalyzer:
         face = resample_face(ts, s.face[:s.n], grid)
         blink = resample(ts, s.blink[:s.n, None], grid)[:, 0]
         pose = resample(ts, s.pose[:s.n], grid)
+        expr = resample(ts, s.expr[:s.n], grid)
+        chest = resample(ts, s.chest[:s.n, None], grid)[:, 0]
+        t_sec = rppg.time_grid(n, LIVE_FS, 1.0)  # analyze_signals' per-second grid
+        extra, voice, extra_summary = session_extras(grid, t_sec, expr, blink, chest, pose,
+                                                     self.audio)
         sig = analyze_signals(rgb, face, blink, pose, LIVE_FS, self.method, self.lo, self.hi,
-                              self.window_s, 1.0, self.blinks)
+                              self.window_s, 1.0, self.blinks, voice=voice)
+        sig.series.update(extra)
 
         # What the user saw live, on the report's time axis.
         h = self.hist
@@ -338,7 +431,138 @@ class LiveAnalyzer:
             "processing_s": None, "speed_x_realtime": None,
             "arousal_note": ("Report arousal uses the whole session as baseline; the live "
                              "column arousal_live used the expanding baseline shown on screen."),
+            **extra_summary,
             **(meta or {}),
         }
         return write_reports(out_dir, info, sig, t0,
                              title=f"{title or 'Webcam session'}  |  {self.method.upper()}")
+
+
+# ---------------------------------------------------------------------------- helpers
+def expression_label(expr: np.ndarray, blink: np.ndarray | None = None) -> str:
+    """Strongest named expression in a window of per-frame EXPR_NAMES rows: "eyes closed",
+    one of EXPR_SHOW, "neutral", or "" without data."""
+    if not len(expr) or not np.isfinite(expr).any():
+        return ""
+    if blink is not None and np.isfinite(blink).any() and np.nanmean(blink) > EYES_CLOSED:
+        return "eyes closed"
+    m = np.nanmean(expr, axis=0)
+    best, ratio = "neutral", 1.0
+    for name, thr in EXPR_SHOW.items():
+        r = m[EXPR_NAMES.index(name)] / thr
+        if r >= ratio:
+            best, ratio = name.replace("_", " "), r
+    return best
+
+
+def voice_label(st: dict, speaking: bool) -> str:
+    sf = st.get("speech_frac", float("nan"))
+    if not np.isfinite(sf):
+        return ""
+    if sf <= audio_mod.SPEAK_FRAC:
+        return "silent"
+    if speaking:
+        f0 = st.get("f0_hz", float("nan"))
+        return f"speaking {f0:.0f} Hz" if np.isfinite(f0) else "speaking"
+    return "other speaker"
+
+
+def session_voice_frames(audio: audio_mod.AudioBuffer, t0: float, t1: float,
+                         block_s: float = 30.0) -> audio_mod.VoiceFrames | None:
+    """Voice frames over [t0, t1] in blocks (bounded memory); the noise floor is taken per
+    block with 2 s context, close to the live trailing-window floor."""
+    parts = []
+    t = t0
+    while t < t1:
+        b = min(t + block_s, t1)
+        ctx, ct = audio.window(t - 2.0, b + 2.0)
+        if len(ctx) >= audio_mod.WIN:
+            floor = audio_mod.noise_floor(audio_mod.loudness_db(ctx))
+            x, xt = audio.window(t, b + audio_mod.WIN / audio_mod.SR)
+            if len(x) >= audio_mod.WIN:
+                vf = audio_mod.voice_frames(x, xt, floor)
+                keep = vf.t < b
+                parts.append(audio_mod.VoiceFrames(vf.t[keep], vf.db[keep], vf.speech[keep],
+                                                   vf.f0[keep]))
+        t = b
+    if not parts:
+        return None
+    return audio_mod.VoiceFrames(*(np.concatenate([getattr(p, k) for p in parts])
+                                   for k in ("t", "db", "speech", "f0")))
+
+
+def session_extras(grid: np.ndarray, t_sec: np.ndarray, expr: np.ndarray, blink: np.ndarray,
+                   chest: np.ndarray, pose: np.ndarray,
+                   audio: audio_mod.AudioBuffer | None) -> tuple[dict, np.ndarray | None, dict]:
+    """Per-second expression, voice and breathing series for the report (centred windows).
+
+    grid: per-frame analysis times (uniform at LIVE_FS); t_sec: per-second times relative to
+    grid[0]. Returns (CSV columns, voice matrix for arousal or None, summary entries)."""
+    from .pipeline import _window_mean
+    n_s = len(t_sec)
+    nan = np.full(n_s, np.nan)
+    series: dict = {}
+    for k, name in enumerate(EXPR_NAMES):
+        series[f"expr_{name}"] = _window_mean(expr[:, k], LIVE_FS, t_sec, EXPR_WINDOW_S)
+    half = int(EXPR_WINDOW_S * LIVE_FS / 2)
+    labels = []
+    for tc in t_sec:
+        c = int(tc * LIVE_FS)
+        sl = slice(max(c - half, 0), c + half)
+        labels.append(expression_label(expr[sl], blink[sl]))
+    series["expression"] = labels
+
+    voice = None
+    speech = nan.copy()
+    summary: dict = {}
+    vf = session_voice_frames(audio, float(grid[0]), float(grid[-1])) if audio is not None else None
+    if vf is not None and len(vf):
+        loud_grid = audio_mod.loudness_on_grid(vf, grid)
+        cols = {k: nan.copy() for k in ("speech_frac", "f0_hz", "loudness_db", "syllable_rate",
+                                        "speak_r")}
+        speaking = np.zeros(n_s, bool)
+        vlabels = []
+        hv = int(VOICE_WINDOW_S * LIVE_FS / 2)
+        for i, tc in enumerate(t_sec):
+            ta = float(grid[0]) + tc
+            st = audio_mod.summarize(vf, ta - VOICE_WINDOW_S / 2, ta + VOICE_WINDOW_S / 2)
+            c = int(tc * LIVE_FS)
+            sl = slice(max(c - hv, 0), c + hv)
+            r = audio_mod.speaking_correlation(expr[sl, _J], loud_grid[sl], LIVE_FS)
+            for k in ("speech_frac", "f0_hz", "loudness_db", "syllable_rate"):
+                cols[k][i] = st[k]
+            cols["speak_r"][i] = r
+            speaking[i] = bool(np.isfinite(st["speech_frac"])
+                               and st["speech_frac"] > audio_mod.SPEAK_FRAC
+                               and np.isfinite(r) and r > audio_mod.R_SPEAK)
+            vlabels.append(voice_label(st, speaking[i]))
+        series.update(cols)
+        series["subject_speaking"] = speaking.astype(int)
+        series["voice"] = vlabels
+        speech = cols["speech_frac"]
+        f0_st = np.where(speaking, audio_mod.f0_semitones(cols["f0_hz"]), np.nan)
+        voice = np.stack([f0_st, np.where(speaking, cols["loudness_db"], np.nan)], 1)
+        sub_f0 = cols["f0_hz"][speaking]
+        summary["voice"] = {
+            "speech_pct": round(100 * float(np.nanmean(vf.speech)), 1),
+            "subject_speaking_pct": round(100 * float(speaking.mean()), 1),
+            "f0_median_hz": round(float(np.nanmedian(sub_f0)), 1)
+            if np.isfinite(sub_f0).any() else None,
+            "syllable_rate_median": round(float(np.nanmedian(cols["syllable_rate"][speaking])), 2)
+            if np.isfinite(cols["syllable_rate"][speaking]).any() else None,
+        }
+
+    rate, rconf = resp_mod.resp_track(chest, pose[:, 1], LIVE_FS, t_sec,
+                                      None if vf is None else np.nan_to_num(speech))
+    series["resp_rate"], series["resp_conf"] = rate, rconf
+    rel = rconf >= resp_mod.RELIABLE
+    summary["breathing_experimental"] = {
+        "rate_median_per_min": round(float(np.nanmedian(rate[rel])), 1) if rel.any() else None,
+        "reliable_seconds_pct": round(100 * float(rel.mean()), 1) if len(rel) else 0.0,
+    }
+    named = [l for l in labels if l]
+    if named:
+        summary["expression_pct"] = {k: round(100 * named.count(k) / len(named), 1)
+                                     for k in dict.fromkeys(sorted(set(named), key=named.count,
+                                                                   reverse=True))}
+    return series, voice, summary

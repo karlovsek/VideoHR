@@ -248,6 +248,11 @@ def fuse_pulses(pulses: np.ndarray, roi_snr: np.ndarray) -> np.ndarray:
     return (norm * w_roi).sum(axis=1) / w_roi.sum()
 
 
+def time_grid(n: int, fps: float, step_s: float = 1.0) -> np.ndarray:
+    """Per-step times (s, centres) used by `estimate_hr` for `n` frames at `fps`."""
+    return (np.arange(max(int(np.floor(n / fps / step_s)), 1)) + 0.5) * step_s
+
+
 def estimate_hr(pulses: np.ndarray, valid: np.ndarray, fps: float, lo: float, hi: float,
                 window_s: float = 10.0, step_s: float = 1.0) -> HRTrack:
     """Sliding-window spectral HR estimation with SNR-weighted ROI fusion.
@@ -255,11 +260,10 @@ def estimate_hr(pulses: np.ndarray, valid: np.ndarray, fps: float, lo: float, hi
     pulses: (N, R) band-passed pulse per ROI.  valid: (N, R) bool, ROI measured in frame.
     """
     n, r = pulses.shape
-    duration = n / fps
     win = int(round(window_s * fps))
     win = min(win, n)
-    n_steps = max(int(np.floor(duration / step_s)), 1)
-    t = (np.arange(n_steps) + 0.5) * step_s
+    t = time_grid(n, fps, step_s)
+    n_steps = len(t)
     nfft = hr_nfft(win)
 
     roi_bpm = np.full((n_steps, r), np.nan)

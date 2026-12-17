@@ -224,6 +224,87 @@ this person usually is in this clip?" - it is not comparable across people or vi
 - The last 5 s of a clip reuse the final full 10 s window, so the BPM there is flat.
 - No validation against contact ground truth was possible on the provided videos.
 
+## 6. Desktop-app channels: voice, facial expression, breathing
+
+Added to the desktop app only (`live_app.py`, `vhr/live.py`; the web app and `analyze.py` are
+unchanged). Motivation: H.264 often removes the pulse colour change (§5, compression), but other
+signals survive. Read-only probes on three test clips (Obama 6:00 still with eyes closed, Obama
+10:00 talking, Trump 0:30-1:30 press conference):
+
+| Channel | Probe result |
+|---|---|
+| Voice | Talking clips: speech 54-65 % of the time, F0 found in ~50 % of 10 ms frames (median ~165 Hz, IQR ~38 Hz), ~4 syllable peaks/s. Still clip: -59 dBFS, 1 % speech. |
+| Expression | Blendshape p5-p95: Trump browDown 0.05-0.71 (frown), talking clip smile 0-0.29 and browInnerUp 0-0.28, still clip flat. |
+| Breathing | 60 s estimates 8 / 16 / 12 per min (chest flow) and 8 / 12 / 12 (head bob), but weak peaks; 20 s chunks jumped 6-21 /min. |
+
+### Voice (`vhr/audio.py`)
+
+Audio: the microphone (webcam sessions, `sounddevice`, stamped with `time.perf_counter` like the
+camera frames) or the file's own track (decoded once with ffmpeg). 16 kHz mono, 40 ms windows
+every 10 ms:
+
+```
+loudness = 20 log10(RMS)                                    dBFS
+speech   = loudness > noise floor + 15 dB and > -55 dBFS    floor = 20th percentile, ~34 s context
+F0       = SR / argmax normalised autocorrelation, 70-400 Hz, voiced if peak > 0.4 (speech frames)
+syllables = peaks of the smoothed loudness envelope (prominence 4 dB, >= 100 ms apart)
+```
+
+**Is the tracked face speaking?** The correlation r over 5 s between the jaw-motion energy
+(|d jawOpen|, 0.3 s smoothing) and the loudness envelope at video rate. Speaking = speech share > 0.3
+and r > **0.25**. With that threshold, 68 % of speech seconds are attributed on the clip where the
+on-screen speaker talks throughout, and 32 % on the Trump clip, where a reporter also speaks off-screen.
+Calibrated on these two clips only.
+
+**Arousal.** With audio the arousal weights become hr 0.30, rmssd 0.15, jump 0.15, blink 0.15,
+motion 0.10, **voice 0.15**, where voice = mean of the robust z of F0 (semitones, floor 1 st) and
+loudness (floor 3 dB) over the seconds where the tracked face speaks (0 elsewhere). The baseline is
+all of the subject's own speech. Without audio the original weights (§5) apply unchanged. Pitch and
+loudness also rise with emphasis, room size and microphone distance: soft evidence, like RMSSD.
+
+### Facial expression (`face.expression_vector`)
+
+Left/right means of the MediaPipe blendshapes: smile (mouthSmile), frown (browDown), brow raise
+(browInnerUp), lip press (mouthPress), jaw open, squint, gaze away (max eyeLook*). Per second, the
+strongest of smile / frown / brow raise (>= 0.3), lip press (>= 0.4) and gaze away (>= 0.5) is named,
+otherwise "neutral"; "eyes closed" if the mean blink score is > 0.6. Squint has a high resting
+level (0.3-0.6) and jaw open is speech, so neither is named. **These are descriptive facial
+movements, not emotions**, and they do not enter the arousal score (§4 applies: a frown is not
+evidence of deception).
+
+### Breathing (`vhr/resp.py`, experimental)
+
+Two sources per frame: the median vertical optical flow (Farneback) in a region below the face
+(face box +- 0.6 face widths, chin + 0.3 .. 1.3 widths, resized to 128 px wide), and the vertical
+nose position. Per 30 s window both are taken as **velocities** (the flow as measured, the nose
+position differentiated), band-passed to 0.1-0.6 Hz, and the periodogram peak (8x zero padding) is
+found. A peak within 0.025 Hz of a band edge is rejected as spectral slope, so the usable range is
+~7.5-34.5 /min.
+
+```
+share   = power within +-0.025 Hz of the peak / band power
+q_i     = clip((share_i - 0.42) / (0.70 - 0.42), 0, 1)
+agree   (|rate_chest - rate_head| <= 3 /min):  q = 0.6 max(q) + 0.4 min(q) + 0.2, rate = share-weighted mean
+disagree: q = 0.6 max(q);  one source only: q = 0.7 q
+conf    = 100 q (1 - 0.6 speech_share)           reliable if conf >= 40
+```
+
+**Null calibration.** A 30 s window holds only ~15 frequency bins in the band, so noise often looks
+peaky. Noise-only windows give share 0.27 (median) and 0.45 (97th percentile), and a breathing
+sine at SNR 1 gives ~0.63. A first version that analysed integrated displacement passed 18-70 %
+of noise windows as reliable (a random walk piles power at the low band edge). With velocities,
+edge rejection and agreement it is <= 0.3 % for white, random-walk and AR(0.95) noise
+(`tests/test_resp.py`).
+
+**Result on YouTube clips:** 0 % reliable seconds on all three test clips, including the
+meditation clip. There the chest and head peak shares were 0.22-0.47 (noise level) and the rate
+jumped 8-30 /min between windows: H.264 removes the subtle motion as it removes the pulse colour.
+No contact reference was available, so the rate is labelled *experimental, unvalidated*; webcam use
+with the shoulders in view is untested so far.
+
+**Cost.** In file mode, the processing time rises by ~17 % (chest flow ~0.9 ms per frame, voice
+and breathing ~10 ms per second).
+
 ## References
 
 - W. Wang, A. C. den Brinker, S. Stuijk, G. de Haan, "Algorithmic Principles of Remote PPG," IEEE TBME, 2017.

@@ -6,3 +6,4 @@ yt-dlp>=2024.10.0
 gradio>=4.44
 matplotlib>=3.8
 pytest>=8.0
+sounddevice>=0.4      # desktop app: microphone input (voice channel)

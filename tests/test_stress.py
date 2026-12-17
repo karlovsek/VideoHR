@@ -122,3 +122,19 @@ def test_smoothed_confidence_has_no_single_second_dips():
     # missing estimates stay at zero
     bpm[30] = np.nan
     assert stress.confidence(np.full(n, 8.0), np.ones(n), np.zeros(n), roi, bpm)[30] == 0
+
+
+def test_arousal_without_voice_is_unchanged_and_voice_raises_score():
+    n = 120
+    rng = np.random.default_rng(5)
+    bpm = 70 + rng.normal(0, 1, n)
+    conf = np.full(n, 90.0)
+    base = stress.arousal(bpm, conf)
+    again = stress.arousal(bpm, conf, voice=None)
+    np.testing.assert_array_equal(base.score, again.score)
+    voice = np.full((n, 2), np.nan)
+    voice[:100] = np.column_stack([10 + rng.normal(0, 1, 100), -30 + rng.normal(0, 2, 100)])
+    voice[80:100] += [5.0, 9.0]  # higher pitch and louder while speaking
+    with_voice = stress.arousal(bpm, conf, voice=voice)
+    assert with_voice.score[85:95].mean() > base.score[85:95].mean() + 3
+    assert "voice" in with_voice.components and "voice" not in base.components

@@ -19,6 +19,9 @@ AGREE_BPM = 6.0
 
 # Arousal component weights (sum to 1).
 WEIGHTS = {"hr": 0.35, "rmssd": 0.20, "jump": 0.20, "blink": 0.15, "motion": 0.10}
+# Desktop app with audio: voice (pitch + loudness while the tracked face speaks) is added.
+WEIGHTS_VOICE = {"hr": 0.30, "rmssd": 0.15, "jump": 0.15, "blink": 0.15, "motion": 0.10,
+                 "voice": 0.15}
 
 # Label thresholds on the 0-100 arousal scale (50 = subject's clip baseline).
 LABELS = ((70.0, "High"), (55.0, "Elevated"), (-np.inf, "Calm"))
@@ -150,7 +153,10 @@ class ArousalResult:
 
 def arousal(bpm: np.ndarray, conf: np.ndarray, rmssd: np.ndarray | None = None,
             blink_rate: np.ndarray | None = None, motion: np.ndarray | None = None,
-            jump_lag_s: int = 5, smooth_s: int = 5) -> ArousalResult:
+            jump_lag_s: int = 5, smooth_s: int = 5,
+            voice: np.ndarray | None = None) -> ArousalResult:
+    """voice (n, 2): F0 in semitones and loudness (dB) per second while the tracked face
+    speaks, NaN otherwise (desktop app only). None keeps the original weights exactly."""
     n = len(bpm)
     zeros = np.zeros(n)
     reliable = conf >= RELIABLE_CONF
@@ -169,7 +175,13 @@ def arousal(bpm: np.ndarray, conf: np.ndarray, rmssd: np.ndarray | None = None,
         "blink": _robust_z(blink_rate, 3.0, base_mask) if blink_rate is not None else zeros,
         "motion": np.clip(_robust_z(motion, 0.1, base_mask), 0, 3) if motion is not None else zeros,
     }
-    z = sum(WEIGHTS[k] * comps[k] for k in WEIGHTS)
+    weights = WEIGHTS
+    if voice is not None:
+        voice = np.asarray(voice, float).reshape(n, 2)
+        # baseline = all of the subject's own speech (not only pulse-reliable seconds)
+        comps["voice"] = 0.5 * (_robust_z(voice[:, 0], 1.0) + _robust_z(voice[:, 1], 3.0))
+        weights = WEIGHTS_VOICE
+    z = sum(weights[k] * comps[k] for k in weights)
     raw = 100 * _sigmoid(1.2 * z)
     raw = _rolling_mean(raw, smooth_s)
     c = np.clip(conf / 100.0, 0, 1)

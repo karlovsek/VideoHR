@@ -27,6 +27,7 @@ Image.open('build/videohr_live.png').save('build/videohr_live.ico', sizes=[(16,1
     --icon build\videohr_live.ico `
     --collect-all mediapipe `
     --hidden-import pygrabber.dshow_graph `
+    --collect-all sounddevice --collect-data _sounddevice_data `
     --exclude-module gradio --exclude-module yt_dlp --exclude-module tkinter `
     --exclude-module pytest --exclude-module IPython --exclude-module pandas `
     live_app.py

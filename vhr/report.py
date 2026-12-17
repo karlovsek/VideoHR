@@ -152,6 +152,21 @@ def summary_markdown(s: dict) -> str:
                      + ", ".join(f"{k} {p:g} %" for k, p in s["unreliable_reasons_pct"].items()))
         if s.get("unreliable_hint"):
             lines.append(f"  - Mostly *{s['unreliable_main_reason']}*: {s['unreliable_hint']}.")
+    # desktop-app channels (present only in live-app reports)
+    if s.get("voice"):
+        vo = s["voice"]
+        lines.append(f"- **Voice:** speech {v(vo['speech_pct'], ' %')} of the time, the tracked "
+                     f"face speaking {v(vo['subject_speaking_pct'], ' %')} of seconds; median "
+                     f"pitch {v(vo['f0_median_hz'], ' Hz')}, "
+                     f"{v(vo['syllable_rate_median'], ' syllables/s')}")
+    if s.get("expression_pct"):
+        lines.append("- **Facial expression** (share of seconds; descriptive, not emotions): "
+                     + ", ".join(f"{k} {p:g} %" for k, p in s["expression_pct"].items()))
+    if s.get("breathing_experimental"):
+        br = s["breathing_experimental"]
+        lines.append(f"- **Breathing (experimental, unvalidated):** median "
+                     f"{v(br['rate_median_per_min'], ' /min')} over reliable seconds "
+                     f"({v(br['reliable_seconds_pct'], ' %')} of seconds)")
     lines += ["", "### Largest pulse changes (5 s span, reliable segments)", ""]
     if s["largest_jumps"]:
         lines += ["| Time | From -> To (BPM) | Delta | Confidence |", "|---|---|---|---|"]
@@ -175,8 +190,10 @@ def plot_timeline(path: Path, series: dict, jumps: list[dict], title: str = "") 
     bpm, conf, aro = series["bpm"], series["confidence"], series["arousal"]
     rel = conf >= RELIABLE_CONF
 
-    fig, axes = plt.subplots(3, 1, figsize=(12, 7.5), sharex=True,
-                             gridspec_kw={"height_ratios": [2.2, 1, 1.4]})
+    extra = "resp_rate" in series  # desktop-app reports: breathing / voice / expression panel
+    ratios = [2.2, 1, 1.4] + ([1.3] if extra else [])
+    fig, axes = plt.subplots(len(ratios), 1, figsize=(12, 7.5 + (2.2 if extra else 0)),
+                             sharex=True, gridspec_kw={"height_ratios": ratios})
     ink, muted, accent = "#222222", "#9a9a9a", "#2a6fdb"
     for ax in axes:
         ax.spines[["top", "right"]].set_visible(False)
@@ -202,6 +219,24 @@ def plot_timeline(path: Path, series: dict, jumps: list[dict], title: str = "") 
     ax.set_ylim(0, 100)
     ax.set_ylabel("Confidence (%)", color=ink)
 
+    if extra:
+        ax = axes[3]
+        rr, rc = np.asarray(series["resp_rate"], float), np.asarray(series["resp_conf"], float)
+        if "subject_speaking" in series:
+            sp = np.asarray(series["subject_speaking"], float) > 0
+            ax.fill_between(t, 0, 40, where=sp, color="#e3ecf9", lw=0, step="mid",
+                            label="tracked face speaking")
+        ax.plot(t, rr, color=muted, lw=1, label="breathing (all)")
+        ax.plot(t, np.where(rc >= 40, rr, np.nan), color="#2f9e6e", lw=1.8,
+                label="breathing (reliable)")
+        for name, col in (("expr_smile", "#e0a020"), ("expr_frown", "#c0392b")):
+            if name in series:
+                ax.plot(t, 40 * np.asarray(series[name], float), color=col, lw=0.9, alpha=0.8,
+                        label=f"{name[5:]} (x40)")
+        ax.set_ylim(0, 40)
+        ax.set_ylabel("Breaths/min\n(experimental)", color=ink)
+        ax.legend(loc="upper left", ncol=5, fontsize=7, frameon=False)
+
     ax = axes[2]
     ax.axhspan(70, 100, color="#f2d0d0", lw=0)
     ax.axhspan(55, 70, color="#fbe8c8", lw=0)
@@ -209,6 +244,7 @@ def plot_timeline(path: Path, series: dict, jumps: list[dict], title: str = "") 
     ax.axhline(50, color=muted, lw=0.8, ls=":")
     ax.set_ylim(0, 100)
     ax.set_ylabel("Arousal (0-100)", color=ink)
+    ax = axes[-1]
     ax.set_xlabel("Time in source video", color=ink)
     ticks = ax.get_xticks()
     ax.set_xticks(ticks)

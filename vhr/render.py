@@ -44,7 +44,8 @@ class Overlay:
     def __init__(self, data: dict, fps: float, first: int):
         """`data` holds per-second arrays (t, bpm, conf, arousal, labels, optional reasons =
         stress.limiting_factor per second) and per-frame arrays (bbox, polys, face) indexed
-        from `first`."""
+        from `first`. Optional desktop-app series (resp, resp_conf, voice, expr_top) add two
+        lines to the panel; without them the overlay is unchanged."""
         self.d = data
         self.fps = fps
         self.first = first
@@ -112,7 +113,8 @@ class Overlay:
             self._bbox_s = None
 
         # ---- info panel (top-left)
-        pw, ph = int(330 * u), int(208 * u)
+        extra = "resp" in d  # desktop app: breathing / voice / expression lines
+        pw, ph = int(330 * u), int((208 + (36 if extra else 0)) * u)
         margin = int(12 * u)
         if self._corner is None:
             self._corner = self._pick_corner(w, h, pw, ph, margin)
@@ -153,6 +155,24 @@ class Overlay:
             _text(frame, self._reason_text(t), (x + int(10 * u), cy + int(8 * u)), 0.42 * u,
                   COL["dim"])
         cy += int(18 * u)
+        if extra:
+            i = self._sec(t)
+            rr = _interp(d["resp"], d["t"], t) if len(d["resp"]) else float("nan")
+            rc = d["resp_conf"][i] if i is not None and i < len(d["resp_conf"]) else 0.0
+            ok = np.isfinite(rr) and rc >= RELIABLE_CONF
+            _text(frame, f"Breath {rr:4.0f} /min (exp.)" if ok else "Breath  -- /min (exp.)",
+                  (x + int(10 * u), cy + int(8 * u)), 0.42 * u, COL["text"] if ok else COL["dim"])
+            cy += int(18 * u)
+            parts = []
+            vo = d["voice"][i] if i is not None and i < len(d.get("voice", [])) else ""
+            ex = d["expr_top"][i] if i is not None and i < len(d.get("expr_top", [])) else ""
+            if vo:
+                parts.append(f"Voice: {vo}")
+            if ex:
+                parts.append(f"Face: {ex}")
+            _text(frame, "   ".join(parts), (x + int(10 * u), cy + int(8 * u)), 0.42 * u,
+                  COL["text"])
+            cy += int(18 * u)
 
         # sparkline: last 30 s of BPM
         sx0, sx1 = x + int(10 * u), x + pw - int(10 * u)
@@ -174,6 +194,14 @@ class Overlay:
             _text(frame, footer, (int(10 * u), h - int(10 * u)), 0.45 * u, COL["dim"])
         return frame
 
+
+    def _sec(self, t: float) -> int | None:
+        """Index of the per-second entry in effect at time t (None before the first)."""
+        tt = self.d["t"]
+        if not len(tt):
+            return None
+        i = int(np.searchsorted(tt, t, side="right") - 1)
+        return min(max(i, 0), len(tt) - 1)
 
     def _reason_text(self, t: float) -> str:
         reasons = self.d.get("reasons")
