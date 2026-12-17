@@ -121,6 +121,7 @@ class FrameMeasure:
     pose: np.ndarray  # (5,) nose_x, nose_y (face widths), yaw, pitch, roll (deg)
     landmarks: np.ndarray | None = None  # (478, 2) all normalized landmarks
     expr: np.ndarray | None = None  # (len(EXPR_NAMES),) expression channels, None if disabled
+    patch_rgb: np.ndarray | None = None  # (P, 3) pulse-map patch RGB (desktop app), None if off
 
 
 def _euler_from_matrix(m: np.ndarray) -> tuple[float, float, float]:
@@ -177,7 +178,7 @@ class FaceTracker:
     SWITCH_FRAMES = 4  # detections (= 12 frames) a clearly better face must win before switching
     LOST_FRAMES = 5  # detections (= 15 frames) the subject may be missing before another is accepted
 
-    def __init__(self, blinks: bool = True, detect_width: int = 640):
+    def __init__(self, blinks: bool = True, detect_width: int = 640, patches: bool = False):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions
         from mediapipe.tasks.python.vision import (FaceLandmarker, FaceLandmarkerOptions,
@@ -185,6 +186,7 @@ class FaceTracker:
 
         self._mp = mp
         self.blinks = blinks
+        self.patches = patches  # also measure the pulse-map patches (vhr.pulsemap)
         self.detect_width = detect_width
         lm_path, yunet_path = ensure_models()
         opts = FaceLandmarkerOptions(
@@ -358,5 +360,10 @@ class FaceTracker:
             yaw, pitch, roll = _euler_from_matrix(np.asarray(res.facial_transformation_matrixes[0]))
         pose = np.array([nose[0], nose[1], yaw, pitch, roll])
 
+        patch_rgb = None
+        if self.patches:
+            from .pulsemap import patch_means
+            patch_rgb = patch_means(frame_bgr, pts)
+
         return FrameMeasure(rgb=means, bbox=bbox, polys=polys, blink=blink, pose=pose,
-                            landmarks=pts, expr=expr)
+                            landmarks=pts, expr=expr, patch_rgb=patch_rgb)

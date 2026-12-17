@@ -51,6 +51,13 @@ TARGET_FACE_PX = 320  # landmarks + skin colour: scale frames so the face is ~th
 MIN_ANALYSIS_W = 640
 DISPLAY_MAX_W = 1280  # initial preview size before the view reports its size
 FRAME_TIMEOUT_S = 0.5  # resend a frame if the UI has not painted the previous one by then
+PULSE_VIEW_HZ = 4.0  # side-panel pulse-map picture updates per second
+PULSE_VIEW_PX = 140  # fits beside the heart rate in the side panel
+PULSE_MAP_HELP = ("Pulse map: how clearly each spot of the face pulses at the shown heart rate. "
+                  "Blue = little pulse, red = clear pulse. Blue areas usually come from hair, "
+                  "a beard, shadow, glare, the face edge or movement (the mouth while talking): "
+                  "aim the light at the face and keep hair off the forehead. It shows signal "
+                  "quality, not emotions; this is not a lie detector.")
 DARK_SKIN = 70.0  # mean skin brightness (0-255) below which the pulse signal drowns in noise
 SMALL_FACE = 0.15  # face narrower than this share of the frame: ask to move closer
 LOCK_AFTER_S = 2.0  # let auto exposure settle before locking it
@@ -225,6 +232,7 @@ class _Segment:
 
 class LiveWorker(QThread):
     frame_ready = Signal(QImage)
+    pulse_view = Signal(QImage)  # face picture with the pulse map, <= PULSE_VIEW_HZ
     state_ready = Signal(object)  # LiveState
     stats_ready = Signal(dict)
     source_ready = Signal(float, float)  # file sessions: clip start and end (s in the video)
@@ -244,6 +252,8 @@ class LiveWorker(QThread):
         self.camera = None  # the frame source (vhr.camera.Camera or vhr.filesource.FileSource)
         self.view_size = (DISPLAY_MAX_W, 720)
         self._frame_sent = 0.0
+        self._pulse_sent = 0.0
+        self.pulse_overlay = False  # draw the pulse map on the preview (never into files)
         self._sound_on = spec.sound
         self.player = None  # vhr.player.AudioPlayer: file sessions in real time
 
@@ -259,6 +269,9 @@ class LiveWorker(QThread):
 
     def set_mirror(self, on: bool) -> None:
         self.mirror = on and not self.spec.is_file
+
+    def set_pulse_overlay(self, on: bool) -> None:
+        self.pulse_overlay = on
 
     def set_view_size(self, w: int, h: int) -> None:
         """Target size of the preview: frames are scaled here (OpenCV releases the GIL),
@@ -310,7 +323,7 @@ class LiveWorker(QThread):
 
         def load_model():
             try:
-                model["tracker"] = FaceTracker(blinks=True)
+                model["tracker"] = FaceTracker(blinks=True, patches=True)  # + pulse map
             except Exception as exc:  # noqa: BLE001 - model missing / download failed
                 model["error"] = exc
         loader = threading.Thread(target=load_model, daemon=True)
@@ -477,6 +490,8 @@ class LiveWorker(QThread):
                 if (not self._frame_busy.is_set()
                         or time.perf_counter() - self._frame_sent > FRAME_TIMEOUT_S):
                     self._emit_frame(newest, t_now, seg)
+                if time.perf_counter() - self._pulse_sent >= 1.0 / PULSE_VIEW_HZ:
+                    self._emit_pulse_view(newest, seg)
 
                 now = time.perf_counter()
                 if now - last_stats >= 0.5:
@@ -594,8 +609,23 @@ class LiveWorker(QThread):
         footer = capture_hint(m, analyzer.last, file_mode=self.spec.is_file)
         if footer is None and analyzer.last is None:
             footer = f"Collecting signal... {max(analyzer.window_s - analyzer.duration, 0):.0f} s"
+        if self.pulse_overlay and m is not None and analyzer.pulse_map is not None:
+            from vhr.pulsemap import draw_heatmap
+            draw_heatmap(img, m.landmarks, analyzer.pulse_map, mirror=mirror)
         self._annotate(img, t_now, m, analyzer, seg.overlay, footer, mirror)
         self._send(img)
+
+    def _emit_pulse_view(self, fr, seg: _Segment) -> None:
+        """Side-panel face picture with the pulse map (newest frame only)."""
+        m, pmap = seg.last_m, seg.analyzer.pulse_map
+        if m is None or pmap is None:
+            return
+        from vhr.pulsemap import face_picture
+        pic = face_picture(fr.image, m.landmarks, pmap, size=PULSE_VIEW_PX, mirror=self.mirror)
+        h, w = pic.shape[:2]
+        self._pulse_sent = time.perf_counter()
+        self.pulse_view.emit(QImage(pic.data, w, h, pic.strides[0],
+                                    QImage.Format.Format_BGR888).copy())
 
     # ------------------------------------------------------------------ shared session steps
     def _open_source(self):
@@ -947,7 +977,12 @@ class SidePanel(QFrame):
             lab.setStyleSheet("color:#8a9099;font-size:9pt")
             return lab
 
-        lay.addWidget(small("HEART RATE"))
+        # header: heart rate + confidence (left), pulse-map face picture (right)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        hl = QVBoxLayout()
+        hl.setSpacing(6)
+        hl.addWidget(small("HEART RATE"))
         row = QHBoxLayout()
         self.hr = QLabel("--")
         self.hr.setStyleSheet("font-size:44pt;font-weight:600;color:#f0f0f0")
@@ -956,12 +991,26 @@ class SidePanel(QFrame):
         row.addWidget(self.hr)
         row.addWidget(unit)
         row.addStretch()
-        lay.addLayout(row)
-
+        hl.addLayout(row)
+        hl.addStretch()
         self.conf_lbl = small("CONFIDENCE  --")
-        lay.addWidget(self.conf_lbl)
+        hl.addWidget(self.conf_lbl)
         self.conf = _bar()
-        lay.addWidget(self.conf)
+        hl.addWidget(self.conf)
+        head.addLayout(hl, 1)
+        pv = QVBoxLayout()
+        pv.setSpacing(2)
+        pm_title = small("PULSE MAP")
+        pm_title.setToolTip(PULSE_MAP_HELP)
+        pv.addWidget(pm_title)
+        self.pulse_pic = QLabel("--")
+        self.pulse_pic.setFixedSize(PULSE_VIEW_PX, PULSE_VIEW_PX)
+        self.pulse_pic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.pulse_pic.setStyleSheet("color:#6b7380;background:#1d2125;border-radius:4px")
+        self.pulse_pic.setToolTip(PULSE_MAP_HELP)
+        pv.addWidget(self.pulse_pic)
+        head.addLayout(pv)
+        lay.addLayout(head)
         lay.addSpacing(8)
 
         self.aro_lbl = QLabel("AROUSAL  --")
@@ -1028,8 +1077,13 @@ class SidePanel(QFrame):
         self.calib.show()
         self.calib_lbl.show()
         self.chart.reset()
+        self.pulse_pic.clear()
+        self.pulse_pic.setText("--")
         for v in self.vals.values():
             v.setText("--")
+
+    def set_pulse_view(self, img: QImage) -> None:
+        self.pulse_pic.setPixmap(QPixmap.fromImage(img))
 
     def update_state(self, st) -> None:
         if st is None:  # analysis restarted (video seek)
@@ -1193,6 +1247,9 @@ class MainWindow(QMainWindow):
             "signal. Locked 2 s after start. Many webcam drivers do not support this: if the "
             "image changes when locking, the app switches back to auto automatically.")
         self.mirror_chk = QCheckBox("Mirror")
+        self.pulse_chk = QCheckBox("Pulse map")
+        self.pulse_chk.setToolTip(PULSE_MAP_HELP + " The overlay is drawn on the preview only, "
+                                  "never into saved videos.")
         self.rec_chk = QCheckBox("Save recording")
         self.rec_chk.setToolTip("Also save the raw camera video (no overlay) with the microphone "
                                 "sound, at the chosen quality. Off: frames are only processed in "
@@ -1221,7 +1278,7 @@ class MainWindow(QMainWindow):
                                ("Mic", self.mic_box),
                                ("Method", self.method_box, self.method_help_btn)])
         self._res_label, self._mic_label = labels[1], labels[2]
-        for w in (self.lock_chk, self.mirror_chk, self.rec_chk):
+        for w in (self.lock_chk, self.mirror_chk, self.rec_chk, self.pulse_chk):
             bl.addWidget(w)
         self._quality_label = _labeled(bl, [("Quality", self.quality_box)])[0]
         bl.addStretch()
@@ -1315,6 +1372,8 @@ class MainWindow(QMainWindow):
         self.rec_btn.clicked.connect(lambda: self.start(record_only=True))
         self.settings_btn.clicked.connect(lambda: self.worker and self.worker.open_camera_settings())
         self.mirror_chk.toggled.connect(lambda on: self.worker and self.worker.set_mirror(on))
+        self.pulse_chk.toggled.connect(
+            lambda on: self.worker and self.worker.set_pulse_overlay(on))
         self.sound_chk.toggled.connect(lambda on: self.worker and self.worker.set_sound(on))
         self.panel.open_btn.clicked.connect(lambda: self.last_out and open_folder(self.last_out))
         self.cam_box.activated.connect(self._source_chosen)
@@ -1346,6 +1405,7 @@ class MainWindow(QMainWindow):
         # the image (verified and undone automatically, but it costs a dark second).
         self.lock_chk.setChecked(s.value("lock_exposure", False, type=bool))
         self.mirror_chk.setChecked(s.value("mirror", True, type=bool))
+        self.pulse_chk.setChecked(s.value("pulse_map", False, type=bool))
         self.rec_chk.setChecked(False)  # privacy: never remembered as on
         q = s.value("rec_quality", "")
         if q and self.quality_box.findText(q) >= 0:
@@ -1363,6 +1423,7 @@ class MainWindow(QMainWindow):
         s.setValue("method", self.method_box.currentText())
         s.setValue("lock_exposure", self.lock_chk.isChecked())
         s.setValue("mirror", self.mirror_chk.isChecked())
+        s.setValue("pulse_map", self.pulse_chk.isChecked())
         s.setValue("file_speed", self.speed_box.currentText())
         s.setValue("file_export", self.export_chk.isChecked())
         s.setValue("file_sound", self.sound_chk.isChecked())
@@ -1617,7 +1678,9 @@ class MainWindow(QMainWindow):
         dpr = self.view.devicePixelRatioF()
         w.set_view_size(int(self.view.width() * dpr), int(self.view.height() * dpr))
         self.view.resized.connect(w.set_view_size)
+        w.set_pulse_overlay(self.pulse_chk.isChecked())
         w.frame_ready.connect(self.view.set_image)
+        w.pulse_view.connect(self.panel.set_pulse_view)
         self.view.consumed.connect(w.frame_consumed)
         w.state_ready.connect(self.panel.update_state)
         w.stats_ready.connect(self._on_stats)

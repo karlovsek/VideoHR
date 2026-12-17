@@ -29,7 +29,7 @@ import numpy as np
 from . import audio as audio_mod
 from . import hrv as hrv_mod
 from . import resp as resp_mod
-from . import rppg, stress
+from . import pulsemap, rppg, stress
 from .face import EXPR_NAMES, ROI_NAMES, FrameMeasure
 
 LIVE_FS = 30.0  # uniform analysis grid (Hz)
@@ -184,6 +184,9 @@ class LiveAnalyzer:
         self.audio: audio_mod.AudioBuffer | None = None  # set by the app when audio exists
         self.recent_boxes: deque[np.ndarray] = deque(maxlen=300)
         self.last: LiveState | None = None
+        # pulse map (desktop app): only when the tracker measures patches
+        self.patches: pulsemap.PatchHistory | None = None
+        self.pulse_map: np.ndarray | None = None  # (P,) SNR dB per patch at the fused HR
 
     # ------------------------------------------------------------------ input
     def add(self, t: float, m: FrameMeasure | None, chest: float = np.nan) -> None:
@@ -194,6 +197,10 @@ class LiveAnalyzer:
         self.samples.append(t, m, chest)
         if m is not None:
             self.recent_boxes.append(m.bbox)
+            if m.patch_rgb is not None:
+                if self.patches is None:
+                    self.patches = pulsemap.PatchHistory(self.window_s + 3.0)
+                self.patches.add(t, m.patch_rgb)
 
     @property
     def duration(self) -> float:
@@ -243,6 +250,11 @@ class LiveAnalyzer:
         bpm_raw = np.nan if f0 is None else f0 * 60
         if f0 is not None:
             self._prev_f = f0
+        self.pulse_map = None
+        if self.patches is not None and f0 is not None:
+            pts, prgb = self.patches.arrays()
+            self.pulse_map = pulsemap.patch_snr(pts, prgb, f0, self.method, self.lo, self.hi,
+                                                self.window_s)
 
         h = self.hist
         h["bpm_raw"].append(bpm_raw)

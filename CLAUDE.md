@@ -82,7 +82,11 @@ Conventions:
 Desktop-only channels (not in the web app / `analyze.py`, by design): `vhr/audio.py` (voice from
 the microphone or the file's audio track: pitch, loudness, speech, and whether the tracked face
 speaks), `face.expression_vector` (blendshapes: smile, frown, ...; descriptive, not emotions) and
-`vhr/resp.py` (breathing from chest optical flow + head bob, experimental). `LiveAnalyzer` computes
+`vhr/resp.py` (breathing from chest optical flow + head bob, experimental) and `vhr/pulsemap.py`
+(pulse map: a face-aligned patch grid, `FaceTracker(patches=True)` -> `FrameMeasure.patch_rgb`,
+kept in a `PatchHistory` ring buffer; `LiveAnalyzer.pulse_map` = per-patch SNR at the fused f0,
+preview/side panel only, not in reports; `batch_pulse` is a closed-form batched POS/CHROM that
+must stay equal to `rppg.pos`/`rppg.chrom`, tested). `LiveAnalyzer` computes
 them per tick and `live.session_extras` computes them for the report. Shared modules only take
 optional, default-off additions for them (`stress.arousal(voice=None)`,
 `pipeline.analyze_signals(voice=None)`, extra `render.Overlay` keys), so the web output stays

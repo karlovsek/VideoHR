@@ -120,6 +120,16 @@ session report add three channels that the web app and `analyze.py` do not have:
   the rhythm, and on compressed YouTube clips the motion is usually too weak (no reliable seconds
   in our tests), so expect "--" there. A webcam with the shoulders in view is the intended use.
 
+**Pulse map (desktop app only): where on the face the pulse comes from.** A grid of about 50 small
+skin patches (forehead, cheeks, nose, chin; eyes, brows and lips excluded) follows the face. Every
+second each patch's pulse is extracted with the chosen method and scored by how clearly it beats at
+the **heart rate shown**: blue = little pulse (about the noise level, -7 dB SNR or less), red = a
+clear pulse (+3 dB or more). The face picture beside the heart rate always shows it; the
+**Pulse map** checkbox also draws it over the live video (preview only, never into saved videos).
+Blue areas usually mean hair or a beard, shadow, glare or glasses frames, the face edge (background
+mixed in) or movement (the mouth while talking). Point the light at the face and keep hair off the
+forehead until the forehead and cheeks turn warm. The map shows signal quality, not feelings.
+
 ## Video magnification (MIT EVM and phase-based)
 
 A second tool reveals invisible changes in a video: the **pulse colour** of a face
