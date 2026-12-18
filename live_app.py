@@ -1487,11 +1487,15 @@ class MainWindow(QMainWindow):
         self.addAction(pause)
 
         self._load_settings()
+        self._devices_loaded = False
         self._update_mode()
-        QTimer.singleShot(0, self.refresh_cameras)
-        QTimer.singleShot(0, self.refresh_microphones)
-        # Import the heavy modules (MediaPipe, SciPy, Matplotlib) while the user picks a camera.
-        threading.Thread(target=_warm_up, daemon=True).start()
+        # Device enumeration (cv2, pygrabber/COM, PortAudio) takes ~0.5 s warm and much longer
+        # cold, so it runs off the GUI thread and the window paints at once. The same thread
+        # then imports the heavy modules (MediaPipe, SciPy, Matplotlib) while the user picks a
+        # camera; doing that only after the scan keeps it from slowing the scan down.
+        self._startup = _DeviceScan()
+        self._startup.devices_found.connect(self._devices_found)
+        threading.Thread(target=self._startup.run, daemon=True).start()
 
     # ------------------------------------------------------------------ settings
     def _load_settings(self) -> None:
@@ -1520,8 +1524,10 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         s = self.settings
         s.setValue("window_geometry", self.saveGeometry())
-        if not self.file_mode:
-            s.setValue("camera", self.cam_box.currentText())
+        if self._devices_loaded:  # before the scan the lists are empty: keep the saved choice
+            if not self.file_mode:
+                s.setValue("camera", self.cam_box.currentText())
+            s.setValue("microphone", self.mic_box.currentText())
         s.setValue("resolution", self.res_box.currentText())
         s.setValue("method", self.method_box.currentText())
         s.setValue("lock_exposure", self.lock_chk.isChecked())
@@ -1531,14 +1537,17 @@ class MainWindow(QMainWindow):
         s.setValue("file_speed", self.speed_box.currentText())
         s.setValue("file_export", self.export_chk.isChecked())
         s.setValue("file_sound", self.sound_chk.isChecked())
-        s.setValue("microphone", self.mic_box.currentText())
         s.setValue("rec_quality", self.quality_box.currentText())
 
-    def refresh_microphones(self) -> None:
-        from vhr.audio import list_microphones
+    def _devices_found(self, cams: list, mics: list) -> None:
+        self._devices_loaded = True
+        self._fill_microphones(mics)
+        self._fill_cameras(cams)
+
+    def _fill_microphones(self, mics: list) -> None:
         self.mic_box.clear()
         self.mic_box.addItem("Off", -1)
-        for idx, name in list_microphones():
+        for idx, name in mics:
             self.mic_box.addItem(name, idx)
         prev = self.settings.value("microphone", "")
         if prev and self.mic_box.findText(prev) >= 0:
@@ -1546,10 +1555,8 @@ class MainWindow(QMainWindow):
         elif self.mic_box.count() > 1:
             self.mic_box.setCurrentIndex(1)
 
-    def refresh_cameras(self) -> None:
-        from vhr.camera import list_cameras
+    def _fill_cameras(self, cams: list) -> None:
         self.cam_box.clear()
-        cams = list_cameras()
         for idx, name in cams:
             self.cam_box.addItem(f"{idx}: {name}", idx)
         self.cam_box.addItem(FILE_ENTRY, FILE_ITEM)
@@ -1622,6 +1629,8 @@ class MainWindow(QMainWindow):
             if file:
                 self.view.clear("Press Start to analyse the video" if self.file_path else
                                 "Choose a video file, or drop one onto the window")
+            elif not self._devices_loaded:
+                self.view.clear("Looking for cameras...")
             else:
                 self.view.clear("Choose a camera and press Start")
 
@@ -1871,6 +1880,32 @@ def _dropped_video(mime) -> Path | None:
             if p.suffix.lower() in VIDEO_EXTS and p.is_file():
                 return p
     return None
+
+
+class _DeviceScan(QObject):
+    """Startup work off the GUI thread: list cameras and microphones, then warm up imports.
+
+    `devices_found` is emitted from the worker thread; the connection to the window is queued,
+    so the slot runs on the GUI thread. pygrabber's comtypes initialises COM on the thread that
+    imports it, which is this one (its only user)."""
+    devices_found = Signal(list, list)
+
+    def run(self) -> None:
+        import logging
+        cams: list = []
+        mics: list = []
+        try:
+            from vhr.camera import list_cameras
+            cams = list_cameras()
+        except Exception:  # noqa: BLE001 - shown as "No camera found", details in the log
+            logging.exception("Camera enumeration failed")
+        try:
+            from vhr.audio import list_microphones
+            mics = list_microphones()
+        except Exception:  # noqa: BLE001 - only "Off" is offered, details in the log
+            logging.exception("Microphone enumeration failed")
+        self.devices_found.emit(cams, mics)
+        _warm_up()
 
 
 def _warm_up() -> None:

@@ -97,3 +97,15 @@ def test_mux_audio_aligns_by_offset(tmp_path, offset):
     onset = t0 + np.argmax(np.abs(y) > 2000 / 32768) / audio.SR
     assert onset == pytest.approx(1.5 + offset, abs=0.03)
     assert probe(video).frame_count == 120  # all video frames kept
+
+
+def test_import_is_light():
+    """The live app lists microphones on the GUI thread at startup: importing vhr.audio must
+    not pull in scipy.signal (~1.2 s warm, several seconds on a cold start)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    code = "import sys, vhr.audio; print('scipy.signal' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=Path(__file__).parents[1], check=True)
+    assert out.stdout.strip() == "False"

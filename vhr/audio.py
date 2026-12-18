@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from scipy import signal
+
+# scipy.signal is imported where it is used, not here: the live app lists microphones on the
+# GUI thread at startup, and scipy.signal costs ~1.2 s to import (seconds more on a cold start).
 
 SR = 16000  # analysis sample rate (Hz)
 HOP = 160  # 10 ms frames
@@ -153,6 +155,8 @@ class Microphone:
             import sounddevice as sd
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"Audio input unavailable: {exc}") from exc
+        from scipy.signal import resample_poly  # here, not in the PortAudio callback
+        self._resample_poly = resample_poly
         if self.wav_path is not None:
             self._wav = wave.open(str(self.wav_path), "wb")
             self._wav.setnchannels(1)
@@ -185,7 +189,7 @@ class Microphone:
         x = indata[:, 0]
         if self._rate != SR:
             g = np.gcd(SR, self._rate)
-            x = signal.resample_poly(x.astype(np.float32), SR // g, self._rate // g)
+            x = self._resample_poly(x.astype(np.float32), SR // g, self._rate // g)
             x = np.clip(x, -32768, 32767).astype(np.int16)
         if self.t_first is None:
             self.t_first = t_start
@@ -303,6 +307,7 @@ def syllable_count(vf: VoiceFrames) -> int:
     """Peaks of the smoothed loudness envelope inside speech (~ syllable nuclei)."""
     if len(vf) < 15:
         return 0
+    from scipy import signal
     env = signal.savgol_filter(vf.db, 11, 2)
     pk, _ = signal.find_peaks(env, prominence=4, distance=10)
     return int(vf.speech[pk].sum())
