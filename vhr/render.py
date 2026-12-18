@@ -21,7 +21,9 @@ COL = {  # BGR
     "text": (245, 245, 245),
     "dim": (160, 160, 160),
     "spark": (90, 200, 255),
+    "hand": (230, 210, 40),  # cyan: hand ROIs and hand BPM (desktop app)
 }
+HAND_AGREE_BPM = 5.0  # |face - hand| shown as "agrees" (= live.HAND_AGREE_SHOW)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 # Short overlay wording for stress.limiting_factor labels.
@@ -45,7 +47,8 @@ class Overlay:
         """`data` holds per-second arrays (t, bpm, conf, arousal, labels, optional reasons =
         stress.limiting_factor per second) and per-frame arrays (bbox, polys, face) indexed
         from `first`. Optional desktop-app series (resp, resp_conf, voice, expr_top) add two
-        lines to the panel; without them the overlay is unchanged."""
+        lines to the panel, and "hand_bpm" (hand tracking, valid seconds, NaN otherwise) one
+        more; without them the overlay is unchanged."""
         self.d = data
         self.fps = fps
         self.first = first
@@ -82,9 +85,11 @@ class Overlay:
                             d["polys"][k] if face else None, label)
 
     def draw_at(self, frame: np.ndarray, t: float, bbox: np.ndarray | None,
-                polys: np.ndarray | None, label: str, footer: str | None = None) -> np.ndarray:
+                polys: np.ndarray | None, label: str, footer: str | None = None,
+                hand=None) -> np.ndarray:
         """Draw the overlay for time `t` (s, on the `d["t"]` axis) with the given face box and
-        ROI polygons (normalized, None = no face). Used by file rendering and the live app."""
+        ROI polygons (normalized, None = no face). Used by file rendering and the live app.
+        `hand`: a vhr.hands.HandMeasure (desktop app) whose ROIs are drawn in cyan."""
         d = self.d
         h, w = frame.shape[:2]
         u = max(h / 720.0, 0.5)  # UI scale
@@ -111,10 +116,14 @@ class Overlay:
                   color if reliable else COL["dim"], max(int(2 * u), 1))
         else:
             self._bbox_s = None
+        hand_bpm = self._hand_bpm(t)
+        if hand is not None:
+            self._draw_hand(frame, hand, hand_bpm, u)
 
         # ---- info panel (top-left)
         extra = "resp" in d  # desktop app: breathing / voice / expression lines
-        pw, ph = int(330 * u), int((208 + (36 if extra else 0)) * u)
+        has_hand = "hand_bpm" in d  # desktop app with hand tracking: one more line
+        pw, ph = int(330 * u), int((208 + (36 if extra else 0) + (18 if has_hand else 0)) * u)
         margin = int(12 * u)
         if self._corner is None:
             self._corner = self._pick_corner(w, h, pw, ph, margin)
@@ -173,6 +182,16 @@ class Overlay:
             _text(frame, "   ".join(parts), (x + int(10 * u), cy + int(8 * u)), 0.42 * u,
                   COL["text"])
             cy += int(18 * u)
+        if has_hand:
+            if np.isfinite(hand_bpm):
+                delta = abs(bpm - hand_bpm) if np.isfinite(bpm) else float("nan")
+                rel = ("" if not np.isfinite(delta) else "  (agrees)" if delta <= HAND_AGREE_BPM
+                       else f"  (differs by {delta:.0f})")
+                txt, col = f"Hand {hand_bpm:4.0f} BPM{rel}", COL["hand"]
+            else:
+                txt, col = "Hand   -- BPM", COL["dim"]
+            _text(frame, txt, (x + int(10 * u), cy + int(8 * u)), 0.42 * u, col)
+            cy += int(18 * u)
 
         # sparkline: last 30 s of BPM
         sx0, sx1 = x + int(10 * u), x + pw - int(10 * u)
@@ -194,6 +213,25 @@ class Overlay:
             _text(frame, footer, (int(10 * u), h - int(10 * u)), 0.45 * u, COL["dim"])
         return frame
 
+
+    def _hand_bpm(self, t: float) -> float:
+        """Hand BPM of the second in effect at t (NaN when invalid or without hand data)."""
+        hb = self.d.get("hand_bpm")
+        i = self._sec(t)
+        if hb is None or i is None or i >= len(hb):
+            return float("nan")
+        return float(hb[i])
+
+    @staticmethod
+    def _draw_hand(frame: np.ndarray, hand, hand_bpm: float, u: float) -> None:
+        h, w = frame.shape[:2]
+        for poly in hand.polygons():
+            cv2.polylines(frame, [(poly * (w, h)).astype(np.int32)], True, COL["hand"], 1,
+                          cv2.LINE_AA)
+        x0, y0 = int(hand.bbox[0] * w), int(hand.bbox[1] * h)
+        tag = f"Hand {hand_bpm:.0f}" if np.isfinite(hand_bpm) else "Hand --"
+        _text(frame, tag, (x0, max(y0 - int(8 * u), int(20 * u))), 0.6 * u,
+              COL["hand"] if np.isfinite(hand_bpm) else COL["dim"], max(int(2 * u), 1))
 
     def _sec(self, t: float) -> int | None:
         """Index of the per-second entry in effect at time t (None before the first)."""

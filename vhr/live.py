@@ -15,7 +15,10 @@ saved reports are computed exactly like the reports of a video file.
 
 Desktop-only channels (not in the file pipeline / web app): facial expression (blendshapes),
 voice (from `audio`, an `vhr.audio.AudioBuffer` on the analysis time axis: the microphone for a
-webcam, the file's own track for a saved video) and breathing (EXPERIMENTAL, `vhr.resp`).
+webcam, the file's own track for a saved video), breathing (EXPERIMENTAL, `vhr.resp`) and, with
+`hands=True`, a second pulse measurement from the hand's skin (`vhr.hands`). The hand is an
+independent measurement of the same heart: agreement raises confidence, clear disagreement lowers
+it (stress q_hand); the reported heart rate stays the face estimate.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from . import hrv as hrv_mod
 from . import resp as resp_mod
 from . import pulsemap, rppg, stress
 from .face import EXPR_NAMES, ROI_NAMES, FrameMeasure
+from .hands import HAND_ROIS, HandMeasure
 
 LIVE_FS = 30.0  # uniform analysis grid (Hz)
 MAX_GAP_S = 0.25  # longer gaps between samples count as missing data
@@ -43,6 +47,14 @@ EXPR_WINDOW_S = 2.0  # expression averaging window
 # are not named: squint has a high resting level, jaw_open is speech).
 EXPR_SHOW = {"smile": 0.3, "frown": 0.3, "brow_raise": 0.3, "lip_press": 0.4, "gaze_away": 0.5}
 EYES_CLOSED = 0.6  # mean blink score above which gaze is not interpretable
+# Hand pulse channel (desktop app): a second is valid only with all of
+HAND_MIN_SHARE = 0.7  # share of window samples with a usable hand ROI
+# mean hand motion over the HR window below this (hand sizes / s). On the reference recording a
+# hand held still gave 0.15-0.3, a moving one 0.7-1.2 (docs/RESEARCH.md).
+HAND_MOTION_MAX = 0.5
+HAND_MIN_SNR = -4.0  # fused hand SNR (dB); the no-pulse noise floor is about -7.5 dB
+PALM_S = 3.0  # trailing span (s) for the palm / back majority shown live
+HAND_AGREE_SHOW = 5.0  # |face - hand| BPM shown as "agrees" (summary agree_pct, UI wording)
 _J = EXPR_NAMES.index("jaw_open")
 
 
@@ -72,6 +84,14 @@ class LiveState:
     loudness_db: float = float("nan")
     voice: str = ""  # "speaking 180 Hz" | "other speaker" | "silent" | "" (no audio)
     expression: str = ""  # strongest named expression, "neutral", "eyes closed" or ""
+    # hand pulse channel (LiveAnalyzer(hands=True)); NaN / "" when off
+    hand_bpm: float = float("nan")
+    hand_snr: float = float("nan")
+    hand_valid: bool = False
+    face_hand_delta: float = float("nan")  # |bpm - hand_bpm| when both are valid
+    hand_motion: float = float("nan")  # mean hand motion over the HR window (hand sizes/s)
+    hand_status: str = ""  # "ok", "no hand", "hand moving", "hand covers face", "weak hand signal"
+    palm_facing: bool | None = None  # mostly palm (True) / back (False) to the camera
 
 
 class _Samples:
@@ -114,6 +134,37 @@ class _Samples:
         return slice(int(np.searchsorted(self.t[:self.n], t0, side="left")), self.n)
 
 
+class _HandSamples:
+    """Growable per-frame hand arrays, only for frames with a hand (session-long, ~20 floats
+    per frame)."""
+
+    def __init__(self, cap: int = 4096):
+        self.n = 0
+        self.t = np.zeros(cap)
+        self.rgb = np.full((cap, len(HAND_ROIS), 3), np.nan)
+        self.motion = np.full(cap, np.nan)
+        self.palm = np.full(cap, np.nan)  # 1 palm, 0 back, NaN edge-on
+        self.covers = np.zeros(cap, bool)
+
+    def append(self, t: float, h: HandMeasure) -> None:
+        if self.n == len(self.t):
+            cap = 2 * len(self.t)
+            for name in ("t", "rgb", "motion", "palm", "covers"):
+                old = getattr(self, name)
+                new = np.full((cap,) + old.shape[1:], np.nan if old.dtype != bool else False,
+                              dtype=old.dtype)
+                new[:self.n] = old[:self.n]
+                setattr(self, name, new)
+        i = self.n
+        self.t[i], self.rgb[i], self.motion[i] = t, h.rgb, h.motion
+        self.palm[i] = np.nan if h.palm_facing is None else float(h.palm_facing)
+        self.covers[i] = h.covers_face
+        self.n += 1
+
+    def since(self, t0: float) -> slice:
+        return slice(int(np.searchsorted(self.t[:self.n], t0, side="left")), self.n)
+
+
 def _valid_on_grid(ts: np.ndarray, grid: np.ndarray, max_gap: float) -> np.ndarray:
     """True where a grid time lies between two samples at most `max_gap` apart
     (or within half a grid step of the first/last sample)."""
@@ -137,6 +188,8 @@ def resample(ts: np.ndarray, x: np.ndarray, grid: np.ndarray, group: int | None 
     `group` columns (e.g. 3 = one RGB triple per ROI; default: all columns together). A group
     is NaN on the grid wherever its finite samples are more than `max_gap` apart."""
     shape = x.shape[1:]
+    if len(x) == 0:
+        return np.full((len(grid),) + shape, np.nan)
     flat = x.reshape(len(x), -1)
     c_all = flat.shape[1]
     g = group or c_all
@@ -169,8 +222,12 @@ class LiveAnalyzer:
     """Feed `add(t, measure)` for every processed frame; call `tick()` about once per second."""
 
     def __init__(self, method: str = "pos", window_s: float = 10.0, blinks: bool = True,
-                 min_hz: float = 0.7, max_hz: float = 3.5, calibration_s: int = CALIBRATION_S):
+                 min_hz: float = 0.7, max_hz: float = 3.5, calibration_s: int = CALIBRATION_S,
+                 hands: bool = False):
         self.method, self.window_s, self.blinks = method, window_s, blinks
+        self.hands = hands  # hand pulse channel: add(..., hand=HandMeasure) is used
+        self.hand_samples = _HandSamples() if hands else None
+        self._hand_prev_f: float | None = None
         self.lo, self.hi = min_hz, max_hz
         self.calibration_s = calibration_s
         self.samples = _Samples(len(ROI_NAMES))
@@ -180,7 +237,8 @@ class LiveAnalyzer:
             "t", "bpm", "bpm_raw", "snr", "conf", "rmssd", "sdnn", "blink_rate", "motion",
             "face_ratio", "arousal", "label", "roi_bpm", "roi_snr",
             "resp_rate", "resp_conf", "speech_frac", "speaking", "f0_hz", "loudness_db",
-            "voice", "expression")}
+            "voice", "expression",
+            "hand_bpm_raw", "hand_bpm", "hand_snr", "hand_valid")}
         self.audio: audio_mod.AudioBuffer | None = None  # set by the app when audio exists
         self.recent_boxes: deque[np.ndarray] = deque(maxlen=300)
         self.last: LiveState | None = None
@@ -189,12 +247,16 @@ class LiveAnalyzer:
         self.pulse_map: np.ndarray | None = None  # (P,) SNR dB per patch at the fused HR
 
     # ------------------------------------------------------------------ input
-    def add(self, t: float, m: FrameMeasure | None, chest: float = np.nan) -> None:
+    def add(self, t: float, m: FrameMeasure | None, chest: float = np.nan,
+            hand: HandMeasure | None = None) -> None:
         """One processed frame at capture time `t` (s since session start, increasing).
-        `chest`: vertical chest/shoulder flow for breathing (`resp.chest_motion`), optional."""
+        `chest`: vertical chest/shoulder flow for breathing (`resp.chest_motion`), optional.
+        `hand`: the subject hand (hands=True), measured independently of the face."""
         if self.samples.n and t <= self.samples.t[self.samples.n - 1]:
             return  # out of order or duplicate
         self.samples.append(t, m, chest)
+        if hand is not None and self.hand_samples is not None:
+            self.hand_samples.append(t, hand)
         if m is not None:
             self.recent_boxes.append(m.bbox)
             if m.patch_rgb is not None:
@@ -267,8 +329,15 @@ class LiveAnalyzer:
         motion_win = float(np.nanmean(mw)) if np.isfinite(mw).any() else np.nan
         motion_s = float(np.nanmean(m2)) if np.isfinite(m2).any() else np.nan
 
+        hk: dict = {}
+        hand_kw: dict = {}
+        if self.hands:
+            hk = self._hand_tick(grid, W, bpm)
+            hand_kw = {"hand_bpm": np.array([hk["hand_bpm"]]),
+                       "hand_valid": np.array([hk["hand_valid"]])}
         conf = float(stress.confidence(np.array([snr]), np.array([face_ratio]),
-                                       np.array([motion_win]), roi_bpm[None], np.array([bpm]))[0])
+                                       np.array([motion_win]), roi_bpm[None], np.array([bpm]),
+                                       **hand_kw)[0])
 
         # HRV over the trailing ~30 s: centre a 60 s window on the newest time.
         rmssd = sdnn = np.nan
@@ -318,8 +387,63 @@ class LiveAnalyzer:
             face_ratio=face_ratio, input_fps=in_fps, low_fps=in_fps < MIN_FPS,
             resp_rate=ex["resp_rate"], resp_conf=ex["resp_conf"], speech_frac=ex["speech_frac"],
             subject_speaking=ex["speaking"], f0_hz=ex["f0_hz"], loudness_db=ex["loudness_db"],
-            voice=ex["voice"], expression=ex["expression"])
+            voice=ex["voice"], expression=ex["expression"],
+            **{k: v for k, v in hk.items() if k != "hand_bpm_raw"})
         return self.last
+
+    # ------------------------------------------------------------------ hand pulse channel
+    def _hand_tick(self, grid: np.ndarray, W: int, bpm: float) -> dict:
+        """Hand HR for the newest second over the same trailing window as the face, appended
+        to the history. Returns the LiveState hand fields."""
+        hs = self.hand_samples
+        t1 = float(grid[-1])
+        sl = hs.since(float(grid[0]) - 2 * MAX_GAP_S)
+        rgb = resample(hs.t[sl], hs.rgb[sl], grid, group=3)
+        valid = np.all(np.isfinite(rgb), axis=2)
+        R = rgb.shape[1]
+        pulses = np.zeros((len(grid), R))
+        for r in range(R):
+            if valid[:, r].mean() > 0.05:
+                pulses[:, r] = rppg.extract_pulse(rgb[:, r], LIVE_FS, self.method, self.lo, self.hi)
+        _, _, f0, snr = rppg.window_estimate(pulses[-W:], valid[-W:], LIVE_FS, self.lo, self.hi,
+                                             self._nfft, self._hand_prev_f)
+        raw = np.nan if f0 is None else f0 * 60
+        if f0 is not None:
+            self._hand_prev_f = f0
+        h = self.hist
+        h["hand_bpm_raw"].append(raw)
+        hb = self._smooth(raw, raw_key="hand_bpm_raw", out_key="hand_bpm")
+
+        share = float(valid[-W:].any(axis=1).mean())
+        # movement anywhere in the spectral window disturbs the estimate (as q_motion for the face)
+        mot = hs.motion[hs.since(t1 - self.window_s)]
+        motion = float(np.nanmean(mot)) if np.isfinite(mot).any() else np.nan
+        rec = hs.since(t1 - PALM_S)
+        recent = hs.since(t1 - 1.0)
+        # present = a usable hand in at least half of the last second (a hand leaving the frame
+        # is still caught now and then, which must not keep the channel alive)
+        present = recent.stop > recent.start and (
+            valid[-int(LIVE_FS):].any(axis=1).mean() >= 0.5 or hs.covers[recent].mean() > 0.5)
+        covers = present and hs.covers[recent].mean() > 0.5
+        palm = hs.palm[rec]
+        palm = palm[np.isfinite(palm)]
+        facing = None if not len(palm) else bool(palm.mean() >= 0.5)
+        if not present:
+            status = "no hand"
+        elif covers:
+            status = "hand covers face"
+        elif not (np.isfinite(motion) and motion < HAND_MOTION_MAX):
+            status = "hand moving"
+        elif share < HAND_MIN_SHARE or not (np.isfinite(snr) and snr >= HAND_MIN_SNR):
+            status = "weak hand signal"
+        else:
+            status = "ok"
+        ok = status == "ok" and np.isfinite(hb)
+        delta = abs(bpm - hb) if ok and np.isfinite(bpm) else np.nan
+        for k, v in (("hand_bpm", hb), ("hand_snr", snr), ("hand_valid", ok)):
+            h[k].append(v)
+        return {"hand_bpm": hb, "hand_snr": snr, "hand_valid": ok, "face_hand_delta": delta,
+                "hand_status": status, "palm_facing": facing, "hand_motion": motion}
 
     # ------------------------------------------------------------------ desktop-only channels
     def _extras(self, grid, expr, blink, chest, pose) -> dict:
@@ -366,14 +490,15 @@ class LiveAnalyzer:
         ld = np.where(sp, np.array(h["loudness_db"], float), np.nan)
         return np.stack([f0, ld], 1)
 
-    def _smooth(self, bpm_raw: float, kernel: int = 5, max_jump: float = 12.0) -> float:
-        """Causal version of `rppg.smooth_track`: median of the last `kernel` raw estimates,
-        step limited to `max_jump` BPM per second."""
+    def _smooth(self, bpm_raw: float, kernel: int = 5, max_jump: float = 12.0,
+                raw_key: str = "bpm_raw", out_key: str = "bpm") -> float:
+        """Causal version of `rppg.smooth_track`: median of the last `kernel` raw estimates
+        (hist[raw_key]), step limited to `max_jump` BPM per second vs hist[out_key]."""
         if not np.isfinite(bpm_raw):
             return np.nan
-        raw = np.array(self.hist["bpm_raw"][-kernel:])
+        raw = np.array(self.hist[raw_key][-kernel:])
         x = float(np.median(raw[np.isfinite(raw)]))
-        prev = next((b for b in reversed(self.hist["bpm"]) if np.isfinite(b)), None)
+        prev = next((b for b in reversed(self.hist[out_key]) if np.isfinite(b)), None)
         if prev is not None and abs(x - prev) > max_jump:
             x = prev + np.sign(x - prev) * max_jump
         return x
@@ -383,7 +508,11 @@ class LiveAnalyzer:
         """Per-second arrays in the format `render.Overlay` expects (time axis = session s)."""
         h = self.hist
         boxes = np.array(self.recent_boxes) if self.recent_boxes else np.zeros((0, 4))
-        return {"t": np.array(h["t"], float), "bpm": np.array(h["bpm"], float),
+        hand = {}
+        if self.hands:  # hand BPM on valid seconds only (NaN otherwise)
+            hand["hand_bpm"] = np.where(np.array(h["hand_valid"], bool),
+                                        np.array(h["hand_bpm"], float), np.nan)
+        return {**hand, "t": np.array(h["t"], float), "bpm": np.array(h["bpm"], float),
                 "conf": np.array(h["conf"], float), "arousal": np.array(h["arousal"], float),
                 "labels": list(h["label"]), "bbox": boxes, "face": np.ones(len(boxes), bool),
                 "resp": np.array(h["resp_rate"], float),
@@ -414,9 +543,17 @@ class LiveAnalyzer:
         t_sec = rppg.time_grid(n, LIVE_FS, 1.0)  # analyze_signals' per-second grid
         extra, voice, extra_summary = session_extras(grid, t_sec, expr, blink, chest, pose,
                                                      self.audio)
+        ht = None
+        if self.hands:
+            ht = hand_track(grid, t_sec, self.hand_samples, self.method, self.lo, self.hi,
+                            self.window_s)
         sig = analyze_signals(rgb, face, blink, pose, LIVE_FS, self.method, self.lo, self.hi,
-                              self.window_s, 1.0, self.blinks, voice=voice)
+                              self.window_s, 1.0, self.blinks, voice=voice,
+                              hand=None if ht is None else (ht["bpm"], ht["valid"]))
         sig.series.update(extra)
+        if ht is not None:
+            hand_cols, extra_summary["hand"] = hand_report(sig.hr.bpm, ht)
+            sig.series.update(hand_cols)
 
         # What the user saw live, on the report's time axis.
         h = self.hist
@@ -448,6 +585,59 @@ class LiveAnalyzer:
         }
         return write_reports(out_dir, info, sig, t0,
                              title=f"{title or 'Webcam session'}  |  {self.method.upper()}")
+
+
+# ---------------------------------------------------------------------------- hand channel
+def hand_track(grid: np.ndarray, t_sec: np.ndarray, hs: _HandSamples, method: str,
+               lo: float, hi: float, window_s: float) -> dict:
+    """Per-second hand HR for the report, on analyze_signals' grid (t_sec relative to grid[0]).
+
+    The whole session's hand samples are resampled onto `grid`, pulses extracted per hand ROI
+    and `rppg.estimate_hr` run exactly like the face. A second is valid when at least
+    HAND_MIN_SHARE of its window has a usable ROI, the mean hand motion over the window is
+    below HAND_MOTION_MAX, the fused SNR reaches HAND_MIN_SNR and the hand is not over the
+    face. Returns bpm, snr, valid (per second) and palm_facing_pct."""
+    from .pipeline import _window_mean
+    n_s = len(t_sec)
+    ts = hs.t[:hs.n]
+    rgb = resample(ts, hs.rgb[:hs.n], grid, group=3)
+    valid = np.all(np.isfinite(rgb), axis=2)
+    R = rgb.shape[1]
+    pulses = np.zeros((len(grid), R))
+    for r in range(R):
+        if valid[:, r].mean() > 0.05:
+            pulses[:, r] = rppg.extract_pulse(rgb[:, r], LIVE_FS, method, lo, hi)
+    hr = rppg.estimate_hr(pulses, valid, LIVE_FS, lo, hi, window_s, 1.0)
+    share = _window_mean(valid.any(axis=1).astype(float), LIVE_FS, t_sec, window_s)
+    motion = resample(ts, hs.motion[:hs.n, None], grid)[:, 0]
+    mot_s = _window_mean(motion, LIVE_FS, t_sec, window_s)
+    covers = resample(ts, hs.covers[:hs.n, None].astype(float), grid)[:, 0]
+    cov_s = _window_mean(covers, LIVE_FS, t_sec, 1.0)
+    ok = ((np.nan_to_num(share) >= HAND_MIN_SHARE)
+          & (np.nan_to_num(mot_s, nan=np.inf) < HAND_MOTION_MAX)
+          & (np.nan_to_num(hr.snr, nan=-np.inf) >= HAND_MIN_SNR)
+          & ~(np.nan_to_num(cov_s) > 0.5) & np.isfinite(hr.bpm))
+    palm = hs.palm[:hs.n]
+    palm = palm[np.isfinite(palm)]
+    return {"bpm": hr.bpm[:n_s], "snr": hr.snr[:n_s], "valid": ok[:n_s], "motion": mot_s[:n_s],
+            "palm_facing_pct": round(100 * float(palm.mean()), 1) if len(palm) else None}
+
+
+def hand_report(bpm: np.ndarray, ht: dict) -> tuple[dict, dict]:
+    """CSV columns and the summary "hand" entry from the final face bpm and `hand_track`."""
+    ok = ht["valid"]
+    both = ok & np.isfinite(bpm)
+    delta = np.where(both, np.abs(bpm - ht["bpm"]), np.nan)
+    cols = {"hand_bpm": ht["bpm"], "hand_snr": ht["snr"], "hand_valid": ok.astype(int),
+            "face_hand_delta": delta, "hand_motion": ht["motion"]}
+    d = delta[both]
+    summary = {
+        "valid_seconds_pct": round(100 * float(ok.mean()), 1) if len(ok) else 0.0,
+        "median_delta_bpm": round(float(np.median(d)), 1) if len(d) else None,
+        "agree_pct": round(100 * float((d <= HAND_AGREE_SHOW).mean()), 1) if len(d) else None,
+        "palm_facing_pct": ht["palm_facing_pct"],
+    }
+    return cols, summary
 
 
 # ---------------------------------------------------------------------------- helpers

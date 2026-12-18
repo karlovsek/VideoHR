@@ -152,11 +152,23 @@ videos (ideally with a contact pulse reference).
 Values below **40 %** are treated as **unreliable**: the BPM is drawn in grey, excluded from the
 summary statistics and from jump detection, and the arousal label reads "Unreliable".
 
+**Face-hand agreement (desktop app, "Track hands").** With hand tracking on, a fifth factor is
+multiplied in before the smoothing (the result is clipped to 100):
+
+```
+q_hand = 0.6 + 0.6 * exp(-(|BPM_face - BPM_hand| / 8.6)^2)    # both valid; 1 otherwise
+       = x1.20 at 0 BPM apart, x1.03 at 5, x0.75 at 10, x0.60 at 20+
+```
+
+(`stress.HAND_Q_MIN`, `HAND_Q_GAIN`, `HAND_AGREE_BPM`; see section 6 for the hand channel.)
+Without a hand channel the key does not exist and confidence is bit-identical (tested).
+
 ### Limiting factor (why confidence is low)
 
 For every unreliable second `stress.limiting_factor` names the weakest term, compared in the
 form it enters the product (`q_face`, `sqrt(q_snr)`, `q_motion^0.25`, `q_agree`):
-*No face*, *Weak pulse signal*, *Head motion* or *Regions disagree*. If the weakest term is SNR
+*No face*, *Weak pulse signal*, *Head motion* or *Regions disagree* (with hand tracking also
+*Face and hand disagree*, `q_hand` < 1; when the two agree, `q_hand` > 1 is never the weakest). If the weakest term is SNR
 or agreement and the scene is static (`static_frac > 0.70`), the label becomes
 *Static scene (video compression)*. Reliable seconds read *OK*.
 
@@ -224,7 +236,7 @@ this person usually is in this clip?" - it is not comparable across people or vi
 - The last 5 s of a clip reuse the final full 10 s window, so the BPM there is flat.
 - No validation against contact ground truth was possible on the provided videos.
 
-## 6. Desktop-app channels: voice, facial expression, breathing
+## 6. Desktop-app channels: voice, facial expression, breathing, hand pulse
 
 Added to the desktop app only (`live_app.py`, `vhr/live.py`; the web app and `analyze.py` are
 unchanged). Motivation: H.264 often removes the pulse colour change (§5, compression), but other
@@ -304,6 +316,78 @@ with the shoulders in view is untested so far.
 
 **Cost.** In file mode, the processing time rises by ~17 % (chest flow ~0.9 ms per frame, voice
 and breathing ~10 ms per second).
+
+### Hand heart rate (`vhr/hands.py`, "Track hands", off by default)
+
+**Idea.** The hand's skin pulses with the same heart as the face, so it is a second, independent
+measurement. Two separate skin sites agreeing within +-5 BPM by chance is unlikely. This is the
+same null argument as for `q_agree` (noise-only ROIs agree within 6 BPM only ~3 % of the time), but
+the hand sites are farther apart and do not share the face's shadows, speech motion or hair. So
+agreement raises confidence (x1.2) and clear disagreement lowers it (x0.75 at 10 BPM, x0.6 at 20+;
+formula in section 5). The reported heart rate stays the face estimate: the hand only votes.
+
+**Tracking.** MediaPipe HandLandmarker (VIDEO mode, `num_hands=2`) runs on the analysis frame
+downscaled to 480 px wide. The skin colour is averaged at the analysis resolution on every frame.
+The hand is tracked independently of the face, also in frames without one. Of up to two hands the
+subject hand is the one with the most usable skin x 1/(1 + motion), with hysteresis: another hand
+must score 1.5x higher for 6 frames. A hand whose box lies more than 30 % inside the face box is
+ignored (it also corrupts the face ROIs); if it is the only hand, the app says "Hand covers the
+face".
+
+**ROIs.** The palm polygon (landmarks 0, 1, 5, 9, 13, 17) is shrunk 25 % towards its centroid. The
+five distal finger segments (tip to the joint below) are quads with a half-width of 0.07 hand sizes
+(|lm0 - lm9|), because fingertips are rich in capillaries. Pixels with V < 40, S > 200 or any
+channel >= 250 are dropped. An ROI is unusable with fewer than 12 px or under 30 % of its area left.
+The hand HR uses the same `rppg.extract_pulse` / `window_estimate` (live) and `estimate_hr` (report)
+with SNR-weighted fusion over the six ROIs, and the same 10 s window and causal smoothing as the face.
+
+**Gating.** A noisy hand must not penalise a good face, so `q_hand` applies only to seconds where the
+hand is valid. That needs all of the following:
+- at least 70 % of the window has a usable ROI;
+- the mean hand motion over the 10 s window is below 0.5 hand sizes/s;
+- the fused hand SNR is at least -4 dB (the noise floor is about -7.5 dB);
+- the hand does not cover the face.
+
+Motion is the median landmark speed. The first version gated on the last 3 s only. It let through
+seconds whose 10 s spectral window still held the movement (and a switch between hands): at
+29-31 s the hand read ~50 BPM against a face at 78. Gating on the whole window, as `q_motion` does
+for the face, removed most of that.
+
+**Palm or back.** The sign of (lm5 - lm0) x (lm17 - lm0) in image coordinates, flipped for the left
+hand, tells palm from back; it is "edge-on" when |cross| / size^2 < 0.15. MediaPipe labels
+handedness as if the image were mirrored, so the code takes the opposite label for our unmirrored
+frames. The result does not depend on that convention or on a camera that mirrors in its driver:
+mirroring flips both the label and the sign. On the reference recording, where the palms faced the
+camera throughout, 99 % of hand frames were classified as palm. No back-of-hand footage has been
+recorded yet, so "the palm gives the stronger signal" is literature-based (glabrous skin, dense
+capillary loops) and not measured here.
+
+**Reference check** (`recording_20261217-162859`: 50 s, 1280x720, near-lossless webcam, file mode):
+
+| Phase | Hand valid | Median abs(face - hand) |
+|---|---|---|
+| 0-12 s, one palm still | 12 / 12 s | 1.8 BPM (face reliable in all 12 s) |
+| 12-29 s, hands moving | 0 s | - |
+| 29-41 s, both palms up, mostly still | 4 s | 27 BPM at 30 s (face unreliable there), 15 at 37 s (hand estimate still climbing after the low stretch), then 3.5 and 0.2 |
+| 42-50 s, hands hidden | 0 s | - |
+
+Overall, 33 % of seconds had a valid hand, with a median delta of 2.5 BPM; 88 % of those seconds were
+within 5 BPM. Hand motion (10 s means) was 0.15-0.3 hand sizes/s while still and 0.7-1.2 while moving,
+which set the 0.5 threshold. In the two-hand phase the hand SNR stayed low (-4 to -5 dB) although
+the hands were still. With one 50 s recording these thresholds are a first calibration; they should
+be checked on more footage, ideally with a contact pulse reference.
+
+**Cost.** In file mode (as fast as possible, 720p) processing fell from 68 to 38 fps (and from 59 to
+33 fps in a second run on a busier machine), about -45 %, with the model on every 2nd frame
+(`HAND_EVERY = 2`; landmarks are reused in between, ROI colour is still measured on every frame).
+On every frame it was 27 fps (-60 %). Most of the cost is MediaPipe's palm detector: with
+`num_hands=2` it runs on every model frame while fewer than two hands are tracked. `num_hands=1`
+halves the model time (12.6 vs 23.4 ms/frame) but gives up choosing the steadier hand. Real-time
+webcam analysis at 30 fps still keeps up.
+
+**Future work.** Pulse transit time: the pulse wave reaches the hand later than the face, so the
+phase lag between the two pulse waveforms relates to arterial stiffness and blood pressure. That
+needs a frame-accurate common clock and higher SNR than a webcam gives; it is not attempted here.
 
 ## References
 

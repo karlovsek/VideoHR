@@ -59,8 +59,15 @@ CONF_SMOOTH_S = 5
 # (H.264 skip blocks, see video.identical_fraction).
 STATIC_FRAC = 0.70
 
+# Desktop app, hand tracking on: face-hand agreement factor (docs/RESEARCH.md)
+# q_hand = HAND_Q_MIN + HAND_Q_GAIN * exp(-(|BPM_face - BPM_hand| / HAND_AGREE_BPM)^2)
+# -> x1.2 at 0 BPM apart, x1.03 at 5, x0.75 at 10, x0.6 at 20+; 1 where either is invalid.
+HAND_AGREE_BPM = 8.6
+HAND_Q_MIN = 0.6
+HAND_Q_GAIN = 0.6
+
 REASONS = {"q_face": "No face", "q_motion": "Head motion", "q_snr": "Weak pulse signal",
-           "q_agree": "Regions disagree"}
+           "q_agree": "Regions disagree", "q_hand": "Face and hand disagree"}
 STATIC_REASON = "Static scene (video compression)"
 
 # One-line hint per dominant reason (used in the summary).
@@ -74,12 +81,30 @@ REASON_HINTS = {
                         "or occlusion); pick a segment with an unobstructed, evenly lit face",
     STATIC_REASON: "the video encoder removed the subtle colour changes; use a less compressed "
                    "source or a segment where the person moves or talks",
+    "Face and hand disagree": "the pulse measured on the hand gave a clearly different heart "
+                              "rate than the face; one of them is disturbed (movement, light, "
+                              "shadow), so neither reading is trustworthy there",
 }
 
 
+def hand_agreement(bpm: np.ndarray, hand_bpm: np.ndarray, hand_valid: np.ndarray) -> np.ndarray:
+    """q_hand per second: > 1 when face and hand agree, < 1 when they clearly differ, 1 where
+    the hand is invalid or either estimate is missing."""
+    bpm = np.asarray(bpm, float)
+    hb = np.asarray(hand_bpm, float)
+    ok = np.asarray(hand_valid, bool) & np.isfinite(bpm) & np.isfinite(hb)
+    delta = np.where(ok, np.abs(bpm - hb), 0.0)
+    q = HAND_Q_MIN + HAND_Q_GAIN * np.exp(-((delta / HAND_AGREE_BPM) ** 2))
+    return np.where(ok, q, 1.0)
+
+
 def confidence_components(snr_db: np.ndarray, face_ratio: np.ndarray, motion: np.ndarray,
-                          roi_bpm: np.ndarray, bpm: np.ndarray) -> dict[str, np.ndarray]:
-    """The four confidence terms per second, each in 0..1 (1 = good)."""
+                          roi_bpm: np.ndarray, bpm: np.ndarray,
+                          hand_bpm: np.ndarray | None = None,
+                          hand_valid: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """The four confidence terms per second, each in 0..1 (1 = good). With a hand channel
+    (desktop app: hand_bpm and hand_valid per second) a fifth term q_hand (0.6..1.2) is added;
+    without it the result has exactly the four original keys."""
     q_snr = _sigmoid(np.nan_to_num(snr_db, nan=-20.0) + 3.0)
     q_face = np.clip(np.nan_to_num(face_ratio), 0, 1)
     # motion: head motion energy (see pipeline); 1.0 ~ strong movement
@@ -91,22 +116,31 @@ def confidence_components(snr_db: np.ndarray, face_ratio: np.ndarray, motion: np
                   else np.zeros(len(bpm)))
     spread = np.nan_to_num(spread, nan=30.0)
     q_agree = np.exp(-((spread / AGREE_BPM) ** 2))
-    return {"q_face": q_face, "q_snr": q_snr, "q_motion": q_motion, "q_agree": q_agree}
+    c = {"q_face": q_face, "q_snr": q_snr, "q_motion": q_motion, "q_agree": q_agree}
+    if hand_bpm is not None and hand_valid is not None:
+        c["q_hand"] = hand_agreement(bpm, hand_bpm, hand_valid)
+    return c
 
 
 def confidence(snr_db: np.ndarray, face_ratio: np.ndarray, motion: np.ndarray,
                roi_bpm: np.ndarray, bpm: np.ndarray,
-               components: dict[str, np.ndarray] | None = None) -> np.ndarray:
-    """Confidence 0-100 = 100 * q_face * q_snr^0.5 * q_motion^0.25 * q_agree, then a centred
-    CONF_SMOOTH_S rolling mean (0 where there is no BPM estimate).
+               components: dict[str, np.ndarray] | None = None,
+               hand_bpm: np.ndarray | None = None,
+               hand_valid: np.ndarray | None = None) -> np.ndarray:
+    """Confidence 0-100 = 100 * q_face * q_snr^0.5 * q_motion^0.25 * q_agree [* q_hand], then
+    a centred CONF_SMOOTH_S rolling mean (0 where there is no BPM estimate), clipped to 100.
+    q_hand only exists with a hand channel (desktop app); without it the result is unchanged.
 
     Calibrated against a no-pulse null: noise-only RGB traces through the same pipeline give
     a fused SNR of about -7.5 dB (median) and ROIs that agree only ~3 % of the time; with
     these constants only a few % of noise seconds reach the 40 % "reliable" threshold. Real
     faces in the YouTube test videos give about -3 .. +1 dB. See docs/RESEARCH.md.
     """
-    c = components or confidence_components(snr_db, face_ratio, motion, roi_bpm, bpm)
+    c = components or confidence_components(snr_db, face_ratio, motion, roi_bpm, bpm,
+                                            hand_bpm, hand_valid)
     conf = 100 * c["q_face"] * np.sqrt(c["q_snr"]) * c["q_motion"] ** 0.25 * c["q_agree"]
+    if "q_hand" in c:
+        conf = conf * c["q_hand"]
     has_bpm = np.isfinite(bpm)
     conf[~has_bpm] = 0.0
     conf = _rolling_mean(conf, CONF_SMOOTH_S)
@@ -116,8 +150,11 @@ def confidence(snr_db: np.ndarray, face_ratio: np.ndarray, motion: np.ndarray,
 
 def _norm_terms(c: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Each term in its "confidence exponent" form, so they compare on the same scale."""
-    return {"q_face": c["q_face"], "q_snr": np.sqrt(c["q_snr"]),
-            "q_motion": c["q_motion"] ** 0.25, "q_agree": c["q_agree"]}
+    t = {"q_face": c["q_face"], "q_snr": np.sqrt(c["q_snr"]),
+         "q_motion": c["q_motion"] ** 0.25, "q_agree": c["q_agree"]}
+    if "q_hand" in c:  # desktop app with hand tracking (> 1 when agreeing: never the weakest)
+        t["q_hand"] = c["q_hand"]
+    return t
 
 
 def limiting_factor(components: dict[str, np.ndarray], conf: np.ndarray,
@@ -126,7 +163,7 @@ def limiting_factor(components: dict[str, np.ndarray], conf: np.ndarray,
     (lowest after the confidence exponents are applied). A weak or disagreeing pulse in a
     static scene (static_frac > STATIC_FRAC) is attributed to video compression."""
     t = _norm_terms(components)
-    keys = list(REASONS)
+    keys = [k for k in REASONS if k in t]
     stack = np.stack([t[k] for k in keys], 1)
     weakest = np.argmin(stack, axis=1)
     out = []

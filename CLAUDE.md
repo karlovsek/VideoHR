@@ -86,11 +86,17 @@ speaks), `face.expression_vector` (blendshapes: smile, frown, ...; descriptive, 
 (pulse map: a face-aligned patch grid, `FaceTracker(patches=True)` -> `FrameMeasure.patch_rgb`,
 kept in a `PatchHistory` ring buffer; `LiveAnalyzer.pulse_map` = per-patch SNR at the fused f0,
 preview/side panel only, not in reports; `batch_pulse` is a closed-form batched POS/CHROM that
-must stay equal to `rppg.pos`/`rppg.chrom`, tested). `LiveAnalyzer` computes
-them per tick and `live.session_extras` computes them for the report. Shared modules only take
-optional, default-off additions for them (`stress.arousal(voice=None)`,
-`pipeline.analyze_signals(voice=None)`, extra `render.Overlay` keys), so the web output stays
-unchanged.
+must stay equal to `rppg.pos`/`rppg.chrom`, tested) and `vhr/hands.py` ("Track hands", default
+off: MediaPipe HandLandmarker, palm + 5 fingertip ROIs, a second pulse measurement of the same
+heart). `HandTracker` runs in `LiveWorker` **independently of the face** (also in frames without
+one), so its `HandMeasure` is passed separately: `LiveAnalyzer(hands=True).add(t, m, chest,
+hand=...)`, not attached to `FrameMeasure`. Hand HR uses the same rppg functions; agreement with
+the face enters confidence as `q_hand` (`stress.confidence_components(hand_bpm=, hand_valid=)`,
+`pipeline.analyze_signals(hand=)`); the reported HR stays the face's. `LiveAnalyzer` computes
+them per tick and `live.session_extras` / `live.hand_track` compute them for the report. Shared
+modules only take optional, default-off additions for them (`stress.arousal(voice=None)`,
+`pipeline.analyze_signals(voice=None, hand=None)`, extra `render.Overlay` keys and
+`draw_at(hand=None)`), so the web output stays unchanged.
 
 `live_app.py` (PySide6 desktop app) runs `LiveWorker` on a frame source: `vhr.camera.Camera`
 (webcam) or `vhr.filesource.FileSource` (saved video). `FileSource` mirrors `Camera`'s interface

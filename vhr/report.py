@@ -167,6 +167,13 @@ def summary_markdown(s: dict) -> str:
         lines.append(f"- **Breathing (experimental, unvalidated):** median "
                      f"{v(br['rate_median_per_min'], ' /min')} over reliable seconds "
                      f"({v(br['reliable_seconds_pct'], ' %')} of seconds)")
+    if s.get("hand"):
+        hd = s["hand"]
+        lines.append(f"- **Hand** (second pulse measurement, same heart): valid in "
+                     f"{v(hd['valid_seconds_pct'], ' %')} of seconds; median |face - hand| "
+                     f"{v(hd['median_delta_bpm'], ' BPM')}, within 5 BPM in "
+                     f"{v(hd['agree_pct'], ' %')} of the seconds both were valid; palm towards "
+                     f"the camera {v(hd['palm_facing_pct'], ' %')} of the time")
     lines += ["", "### Largest pulse changes (5 s span, reliable segments)", ""]
     if s["largest_jumps"]:
         lines += ["| Time | From -> To (BPM) | Delta | Confidence |", "|---|---|---|---|"]
@@ -203,6 +210,10 @@ def plot_timeline(path: Path, series: dict, jumps: list[dict], title: str = "") 
     ax = axes[0]
     ax.plot(t, bpm, color=muted, lw=1, label="all estimates")
     ax.plot(t, np.where(rel, bpm, np.nan), color=accent, lw=1.8, label="reliable (conf >= 40 %)")
+    if "hand_bpm" in series:  # desktop app with hand tracking: valid hand seconds only
+        hv = np.asarray(series["hand_valid"], float) > 0
+        ax.plot(t, np.where(hv, np.asarray(series["hand_bpm"], float), np.nan),
+                color="#17a2b8", lw=1.2, label="hand (valid)")
     if np.isfinite(series["bpm_raw"]).any():
         ax.scatter(t, series["bpm_raw"], s=3, color="#c9c9c9", zorder=0, label="raw spectral peak")
     for j in jumps:
@@ -210,7 +221,8 @@ def plot_timeline(path: Path, series: dict, jumps: list[dict], title: str = "") 
         ax.annotate(f"{j['delta_bpm']:+.0f}", (j["time_s"], np.nanmax(bpm) if np.isfinite(bpm).any() else 0),
                     color="#d9534f", fontsize=8, ha="center", va="bottom")
     ax.set_ylabel("Heart rate (BPM)", color=ink)
-    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=3, fontsize=8, frameon=False)
+    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0),
+              ncol=4 if "hand_bpm" in series else 3, fontsize=8, frameon=False)
 
     ax = axes[1]
     ax.fill_between(t, 0, conf, color=accent, alpha=0.25, lw=0)

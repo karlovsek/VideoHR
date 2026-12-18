@@ -11,7 +11,8 @@ source thread      camera: cv2.VideoCapture (DirectShow) -> timestamped frame qu
                    file: decode -> frame queue, paced to real time or as fast as possible
 audio              camera: microphone (PortAudio callback) -> AudioBuffer, same clock as frames
                    file: the video's audio track, decoded once in a background thread
-processing thread  FaceTracker on every frame -> LiveAnalyzer.add; tick() once per second;
+processing thread  FaceTracker (+ HandTracker when "Track hands" is on) on every frame ->
+                   LiveAnalyzer.add; tick() once per second;
                    overlay drawn on the newest frame only (file export: on every frame)
 UI thread (Qt)     paints the newest frame and the side panel; never blocks on analysis
 
@@ -58,6 +59,11 @@ PULSE_MAP_HELP = ("Pulse map: how clearly each spot of the face pulses at the sh
                   "a beard, shadow, glare, the face edge or movement (the mouth while talking): "
                   "aim the light at the face and keep hair off the forehead. It shows signal "
                   "quality, not emotions; this is not a lie detector.")
+HANDS_HELP = ("Also measure the pulse on a hand held still, palm towards the camera. It is a "
+              "second, independent reading of the same heart: when face and hand agree, "
+              "confidence rises; when they clearly differ, it falls. The heart rate shown stays "
+              "the face's. Costs extra CPU (a second model on every frame). Not a lie detector.")
+HAND_EVERY = 2  # run the hand model on every Nth frame (ROI colour is measured on every frame)
 DARK_SKIN = 70.0  # mean skin brightness (0-255) below which the pulse signal drowns in noise
 SMALL_FACE = 0.15  # face narrower than this share of the frame: ask to move closer
 LOCK_AFTER_S = 2.0  # let auto exposure settle before locking it
@@ -135,6 +141,8 @@ analysis from the new position (10 s until the first heart rate, 60 reliable sec
 arousal baseline is ready); the report covers the part played since the last jump.
 """
 
+HAND_COLOR = "#28d2e6"  # hand pulse channel (= render COL["hand"])
+HAND_AGREE_SHOW = 5.0  # |face - hand| BPM shown as agreeing (= vhr.live.HAND_AGREE_SHOW)
 LABEL_COLORS = {"Calm": "#5ac878", "Elevated": "#fabe28", "High": "#eb3c3c",
                 "Unreliable": "#969696", "Calibrating": "#78aac8"}
 
@@ -153,9 +161,18 @@ HINTS = {  # cause: (live webcam: what the user can change, video file: what the
 }
 
 
-def capture_hint(m, st, file_mode: bool = False) -> str | None:
+HAND_HINTS = {  # hand channel causes, checked after the face ones (same (live, file) pairs)
+    "covers": ("Hand covers the face - move it away", "Hand covers the face"),
+    "moving": ("Hold your hand still, palm to the camera", "Hand is moving - hand pulse paused"),
+    "back": ("Turn your palm to the camera", "Back of the hand towards the camera"),
+    "edge": ("Turn your palm to the camera", "Hand seen edge-on"),
+}
+
+
+def capture_hint(m, st, file_mode: bool = False, hand=None) -> str | None:
     """What limits the signal right now (None = nothing to say). Live: what the user can
-    change. Video file (`file_mode`): describes the footage, since nothing can be changed."""
+    change. Video file (`file_mode`): describes the footage, since nothing can be changed.
+    `hand`: the newest vhr.hands.HandMeasure (hand tracking on), hinted after the face."""
     if st is not None and st.low_fps:
         return f"Frame rate too low for pulse ({st.input_fps:.0f} fps < 15) - values unreliable"
     if m is None:
@@ -169,8 +186,24 @@ def capture_hint(m, st, file_mode: bool = False) -> str | None:
     elif st is not None and st.motion > 0.5:
         cause = "motion"
     else:
-        return None
+        return _hand_hint(st, hand, file_mode)
     return HINTS[cause][file_mode]
+
+
+def _hand_hint(st, hand, file_mode: bool) -> str | None:
+    if hand is None:
+        return None
+    if hand.covers_face:
+        cause = "covers"
+    elif st is not None and st.hand_status == "hand moving":
+        cause = "moving"
+    elif hand.palm_facing is False:
+        cause = "back"
+    elif hand.palm_facing is None:
+        cause = "edge"
+    else:
+        return None
+    return HAND_HINTS[cause][file_mode]
 
 
 def analysis_widths(frame_w: int, face_frac: float | None, current: int | None) -> tuple[int, int]:
@@ -218,14 +251,15 @@ class _Segment:
     """Analysis state of one continuous stretch of input. A file session starts a new segment
     after every seek, so the analysis never sees time jump backwards."""
 
-    def __init__(self, method: str):
+    def __init__(self, method: str, hands: bool = False):
         from vhr.live import LiveAnalyzer
         from vhr.render import Overlay
-        self.analyzer = LiveAnalyzer(method)
+        self.analyzer = LiveAnalyzer(method, hands=hands)
         self.overlay = Overlay(self.analyzer.overlay_data(), fps=1.0, first=0)
         self.export_overlay = Overlay(self.analyzer.overlay_data(), fps=1.0, first=0)
         self.aw: int | None = None
         self.last_m = None
+        self.last_hand = None  # vhr.hands.HandMeasure of the newest frame (hand tracking on)
         self.last_tick = -math.inf
         self.t_first: float | None = None
 
@@ -241,8 +275,10 @@ class LiveWorker(QThread):
     finished_session = Signal(object)  # dict with out_dir, summary_md, files or None
 
     def __init__(self, spec: SessionSpec, method: str, lock: bool, record: bool, mirror: bool,
-                 out_root: Path, quality: str = "Near-lossless"):
+                 out_root: Path, quality: str = "Near-lossless", hands: bool = False,
+                 hand_every: int = HAND_EVERY):
         super().__init__()
+        self.hands, self.hand_every = hands, hand_every  # hand pulse channel (default off)
         self.spec, self.method, self.out_root = spec, method, out_root
         file = spec.is_file
         self.lock, self.record, self.mirror = lock and not file, record and not file, mirror and not file
@@ -324,15 +360,20 @@ class LiveWorker(QThread):
         def load_model():
             try:
                 model["tracker"] = FaceTracker(blinks=True, patches=True)  # + pulse map
+                if self.hands:
+                    from vhr.hands import HandTracker
+                    model["hands"] = HandTracker(every=self.hand_every)
             except Exception as exc:  # noqa: BLE001 - model missing / download failed
                 model["error"] = exc
         loader = threading.Thread(target=load_model, daemon=True)
         loader.start()
         cam = self._open_source()
         loader.join()
+        if cam is None or "error" in model:
+            for k in ("tracker", "hands"):
+                if k in model:
+                    model[k].close()
         if cam is None:
-            if "tracker" in model:
-                model["tracker"].close()
             return
         if "error" in model:
             cam.stop()
@@ -340,9 +381,10 @@ class LiveWorker(QThread):
             self.finished_session.emit(None)
             return
         tracker = model["tracker"]
+        hand_tracker = model.get("hands")
         self.camera = cam
         out_dir = run_dir(self.out_root, sp.file.stem if file else "webcam")
-        seg = _Segment(self.method)
+        seg = _Segment(self.method, self.hands)
 
         cam.start()
         started = datetime.datetime.now().isoformat(timespec="seconds")
@@ -433,10 +475,12 @@ class LiveWorker(QThread):
                 for f in frames:  # every frame feeds the signal
                     if f.generation != generation:  # seek: start a fresh analysis
                         generation = f.generation
-                        seg = _Segment(self.method)
+                        seg = _Segment(self.method, self.hands)
                         seg.analyzer.audio = audio.get("buf")
                         prev_gray = None
                         tracker.reset()
+                        if hand_tracker is not None:
+                            hand_tracker.reset()
                         close_writer(discard=True)
                         speed_pts.clear()
                         self.state_ready.emit(None)
@@ -453,7 +497,10 @@ class LiveWorker(QThread):
                              if seg.last_m is not None and prev_gray is not None
                              and prev_gray.shape == gray.shape else math.nan)
                     prev_gray = gray
-                    seg.analyzer.add(t, seg.last_m, chest)
+                    if hand_tracker is not None:  # independent of the face (also without one)
+                        seg.last_hand = hand_tracker.process(
+                            small, None if seg.last_m is None else seg.last_m.bbox, int(t * 1000))
+                    seg.analyzer.add(t, seg.last_m, chest, hand=seg.last_hand)
                     if seg.t_first is None:
                         seg.t_first = t
                     now = time.perf_counter()
@@ -474,7 +521,8 @@ class LiveWorker(QThread):
                             # only the newest frame is used again (for the preview)
                             img = f.image.copy() if f is frames[-1] else f.image
                             writer.write(self._annotate(img, t, seg.last_m, seg.analyzer,
-                                                        seg.export_overlay), block=True)
+                                                        seg.export_overlay,
+                                                        hand=seg.last_hand), block=True)
                 newest = frames[-1]
                 t_now = newest.t - t0
 
@@ -525,6 +573,8 @@ class LiveWorker(QThread):
                 self.player = None
             cam.stop()
             tracker.close()
+            if hand_tracker is not None:
+                hand_tracker.close()
             self.camera = None
             try:
                 close_writer(discard=False)
@@ -554,6 +604,8 @@ class LiveWorker(QThread):
                             "frames_dropped": cam.dropped}
                     title = None
                 meta["audio_source"] = audio_src if "buf" in audio else "none"
+                if self.hands:
+                    meta["hand_tracking"] = f"on (model every {self.hand_every}. frame)"
                 summary, md, files = analyzer.finalize(out_dir, meta, title=title)
                 if export_path.exists():
                     files["annotated"] = export_path
@@ -567,8 +619,9 @@ class LiveWorker(QThread):
         self.finished_session.emit(self._session_result(result, rec_fin, out_dir))
 
     @staticmethod
-    def _annotate(img, t_now, m, analyzer, overlay, footer=None, mirror=False):
-        """Draw the overlay for face measurement `m` onto `img` (in place, returned)."""
+    def _annotate(img, t_now, m, analyzer, overlay, footer=None, mirror=False, hand=None):
+        """Draw the overlay for face measurement `m` (and hand measurement `hand`, hand
+        tracking on) onto `img` (in place, returned)."""
         bbox = polys = None
         if m is not None:
             bbox, polys = m.bbox, m.polys
@@ -578,7 +631,14 @@ class LiveWorker(QThread):
                 polys[:, 0] = 1 - polys[:, 0]
         st = analyzer.last
         label = st.label if st else ("Calibrating" if m is not None else "Unreliable")
-        return overlay.draw_at(img, t_now, bbox, polys, label, footer)
+        if hand is not None and mirror:
+            import dataclasses
+            hp = hand.polys.copy()
+            hp[:, 0] = 1 - hp[:, 0]
+            hb = hand.bbox
+            hand = dataclasses.replace(hand, polys=hp,
+                                       bbox=np.array([1 - hb[2], hb[1], 1 - hb[0], hb[3]]))
+        return overlay.draw_at(img, t_now, bbox, polys, label, footer, hand=hand)
 
     def _preview(self, fr) -> tuple[np.ndarray, bool]:
         """The frame scaled to the view and mirrored if asked: a copy, safe to draw on."""
@@ -606,13 +666,13 @@ class LiveWorker(QThread):
     def _emit_frame(self, fr, t_now, seg: _Segment) -> None:
         img, mirror = self._preview(fr)
         m, analyzer = seg.last_m, seg.analyzer
-        footer = capture_hint(m, analyzer.last, file_mode=self.spec.is_file)
+        footer = capture_hint(m, analyzer.last, file_mode=self.spec.is_file, hand=seg.last_hand)
         if footer is None and analyzer.last is None:
             footer = f"Collecting signal... {max(analyzer.window_s - analyzer.duration, 0):.0f} s"
         if self.pulse_overlay and m is not None and analyzer.pulse_map is not None:
             from vhr.pulsemap import draw_heatmap
             draw_heatmap(img, m.landmarks, analyzer.pulse_map, mirror=mirror)
-        self._annotate(img, t_now, m, analyzer, seg.overlay, footer, mirror)
+        self._annotate(img, t_now, m, analyzer, seg.overlay, footer, mirror, hand=seg.last_hand)
         self._send(img)
 
     def _emit_pulse_view(self, fr, seg: _Segment) -> None:
@@ -888,9 +948,10 @@ class TrendChart(QWidget):
         self.bpm: deque[float] = deque(maxlen=TREND_S + 5)
         self.rel: deque[bool] = deque(maxlen=TREND_S + 5)
         self.aro: deque[float] = deque(maxlen=TREND_S + 5)
+        self.hand: deque[float] = deque(maxlen=TREND_S + 5)  # valid hand BPM, NaN otherwise
 
     def reset(self) -> None:
-        for d in (self.t, self.bpm, self.rel, self.aro):
+        for d in (self.t, self.bpm, self.rel, self.aro, self.hand):
             d.clear()
         self.update()
 
@@ -899,6 +960,7 @@ class TrendChart(QWidget):
         self.bpm.append(st.bpm)
         self.rel.append(st.confidence >= 40)
         self.aro.append(st.arousal)
+        self.hand.append(st.hand_bpm if st.hand_valid else math.nan)
         self.update()
 
     def paintEvent(self, _ev) -> None:
@@ -912,8 +974,12 @@ class TrendChart(QWidget):
             p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
         p.setFont(QFont("Segoe UI", 8))
         p.setPen(QColor("#8a9099"))
-        p.drawText(QRectF(0, r.bottom() + 2, self.width(), 14), Qt.AlignmentFlag.AlignHCenter,
+        hand = np.array(self.hand, float)
+        caption = (f"last {TREND_S // 60} min  -  HR (blue)  -  hand (cyan)  -  arousal (grey)"
+                   if np.isfinite(hand).any() else
                    f"last {TREND_S // 60} min  -  HR (blue, bold = reliable)  -  arousal (grey)")
+        p.drawText(QRectF(0, r.bottom() + 2, self.width(), 14), Qt.AlignmentFlag.AlignHCenter,
+                   caption)
         if len(self.t) < 2:
             p.end()
             return
@@ -946,6 +1012,9 @@ class TrendChart(QWidget):
         p.drawPath(path(bpm, lo, hi))
         p.setPen(QPen(QColor("#5aa0ff"), 2.4))
         p.drawPath(path(bpm, lo, hi, list(self.rel)))
+        if np.isfinite(hand).any():
+            p.setPen(QPen(QColor(HAND_COLOR), 1.2))
+            p.drawPath(path(hand, lo, hi))
         p.end()
 
 
@@ -992,6 +1061,12 @@ class SidePanel(QFrame):
         row.addWidget(unit)
         row.addStretch()
         hl.addLayout(row)
+        # hand pulse channel (Track hands): fits the header's free space, so the panel keeps
+        # its height at 1360 x 820
+        self.hand_lbl = QLabel("HAND  --")
+        self.hand_lbl.setToolTip(HANDS_HELP)
+        self.hand_lbl.hide()
+        hl.addWidget(self.hand_lbl)
         hl.addStretch()
         self.conf_lbl = small("CONFIDENCE  --")
         hl.addWidget(self.conf_lbl)
@@ -1046,7 +1121,7 @@ class SidePanel(QFrame):
             grid.addWidget(v, i, 1)
             self.vals[k] = v
         lay.addLayout(grid)
-        lay.addStretch()
+        lay.addStretch(1)  # spare height goes here, so the header stays compact
 
         note = QLabel("Physiological arousal relative to the baseline of this session. "
                       "This is <b>not a lie detector</b>: arousal also rises with talking, "
@@ -1066,6 +1141,29 @@ class SidePanel(QFrame):
                                        ("time", "Session", "Analysed")):
             self.names[k].setText(file_name if file else cam_name)
 
+    def set_hands(self, on: bool) -> None:
+        self.hand_lbl.setVisible(on)
+        self._hand_text("HAND  --", "#8a9099")
+
+    def _hand_text(self, text: str, color: str) -> None:
+        self.hand_lbl.setText(text)
+        self.hand_lbl.setStyleSheet(f"color:{color};font-size:9pt")
+
+    def _update_hand(self, st) -> None:
+        if not st.hand_status:
+            return
+        if st.hand_status != "ok":
+            self._hand_text(f"HAND  {st.hand_status}", "#8a9099")
+            return
+        text = f"HAND  {st.hand_bpm:.0f} BPM \u00b7 {st.hand_snr:.0f} dB\n"  # 2nd line: agreement
+        d = st.face_hand_delta
+        if not math.isfinite(d):
+            self._hand_text(text.rstrip(), HAND_COLOR)
+        elif d <= HAND_AGREE_SHOW:
+            self._hand_text(text + "agrees with face", "#5ac878")
+        else:
+            self._hand_text(text + f"differs by {d:.0f} BPM", "#fabe28")
+
     def reset(self) -> None:
         self.hr.setText("--")
         self.hr.setStyleSheet("font-size:44pt;font-weight:600;color:#f0f0f0")
@@ -1079,6 +1177,7 @@ class SidePanel(QFrame):
         self.chart.reset()
         self.pulse_pic.clear()
         self.pulse_pic.setText("--")
+        self._hand_text("HAND  --", "#8a9099")
         for v in self.vals.values():
             v.setText("--")
 
@@ -1112,6 +1211,7 @@ class SidePanel(QFrame):
         self.calib.setVisible(st.calibration < 1)
         self.calib_lbl.setVisible(st.calibration < 1)
         self.chart.add(st)
+        self._update_hand(st)
 
         def fmt(x, f, unit=""):
             return f"{x:{f}}{unit}" if x is not None and math.isfinite(x) else "--"
@@ -1247,6 +1347,8 @@ class MainWindow(QMainWindow):
             "signal. Locked 2 s after start. Many webcam drivers do not support this: if the "
             "image changes when locking, the app switches back to auto automatically.")
         self.mirror_chk = QCheckBox("Mirror")
+        self.hands_chk = QCheckBox("Track hands")
+        self.hands_chk.setToolTip(HANDS_HELP)
         self.pulse_chk = QCheckBox("Pulse map")
         self.pulse_chk.setToolTip(PULSE_MAP_HELP + " The overlay is drawn on the preview only, "
                                   "never into saved videos.")
@@ -1278,7 +1380,7 @@ class MainWindow(QMainWindow):
                                ("Mic", self.mic_box),
                                ("Method", self.method_box, self.method_help_btn)])
         self._res_label, self._mic_label = labels[1], labels[2]
-        for w in (self.lock_chk, self.mirror_chk, self.rec_chk, self.pulse_chk):
+        for w in (self.lock_chk, self.mirror_chk, self.rec_chk, self.pulse_chk, self.hands_chk):
             bl.addWidget(w)
         self._quality_label = _labeled(bl, [("Quality", self.quality_box)])[0]
         bl.addStretch()
@@ -1406,6 +1508,7 @@ class MainWindow(QMainWindow):
         self.lock_chk.setChecked(s.value("lock_exposure", False, type=bool))
         self.mirror_chk.setChecked(s.value("mirror", True, type=bool))
         self.pulse_chk.setChecked(s.value("pulse_map", False, type=bool))
+        self.hands_chk.setChecked(s.value("track_hands", False, type=bool))  # CPU cost: off
         self.rec_chk.setChecked(False)  # privacy: never remembered as on
         q = s.value("rec_quality", "")
         if q and self.quality_box.findText(q) >= 0:
@@ -1424,6 +1527,7 @@ class MainWindow(QMainWindow):
         s.setValue("lock_exposure", self.lock_chk.isChecked())
         s.setValue("mirror", self.mirror_chk.isChecked())
         s.setValue("pulse_map", self.pulse_chk.isChecked())
+        s.setValue("track_hands", self.hands_chk.isChecked())
         s.setValue("file_speed", self.speed_box.currentText())
         s.setValue("file_export", self.export_chk.isChecked())
         s.setValue("file_sound", self.sound_chk.isChecked())
@@ -1596,7 +1700,7 @@ class MainWindow(QMainWindow):
     def _set_controls(self, running: bool) -> None:
         for w in (self.cam_box, self.res_box, self.mic_box, self.method_box, self.lock_chk,
                   self.rec_chk, self.file_btn, self.start_edit, self.end_edit, self.speed_box,
-                  self.export_chk, self.quality_box, self.rec_btn):
+                  self.export_chk, self.quality_box, self.rec_btn, self.hands_chk):
             w.setEnabled(not running)
         self.settings_btn.setEnabled(running)
         self._style_start(not running)
@@ -1670,11 +1774,13 @@ class MainWindow(QMainWindow):
         self._save_settings()
         self.panel.reset()
         self.panel.set_file_mode(spec.is_file)
+        hands = self.hands_chk.isChecked() and spec.analyse
+        self.panel.set_hands(hands)
         self.rec_lbl.clear()
         self.view.clear("Opening video..." if spec.is_file else "Starting camera...")
         w = LiveWorker(spec, self.method_box.currentText().lower(), self.lock_chk.isChecked(),
                        record, self.mirror_chk.isChecked(), Path(OUTPUT_DIR),
-                       quality=self.quality_box.currentText())
+                       quality=self.quality_box.currentText(), hands=hands)
         dpr = self.view.devicePixelRatioF()
         w.set_view_size(int(self.view.width() * dpr), int(self.view.height() * dpr))
         self.view.resized.connect(w.set_view_size)

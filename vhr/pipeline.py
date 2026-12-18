@@ -83,7 +83,8 @@ def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pos
                     fps: float, method: str = "pos", min_hz: float = 0.7, max_hz: float = 3.5,
                     window_s: float = 10.0, step_s: float = 1.0,
                     blinks: bool = True, static: np.ndarray | None = None,
-                    voice: np.ndarray | None = None) -> SignalResult:
+                    voice: np.ndarray | None = None,
+                    hand: tuple[np.ndarray, np.ndarray] | None = None) -> SignalResult:
     """Per-frame measurements on a uniform time grid -> HR, HRV, blinks, confidence, arousal.
 
     rgb (N, R, 3) mean skin colour per ROI (NaN = not measured), face_on (N,) bool,
@@ -91,7 +92,9 @@ def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pos
     pixels vs the previous frame (video.identical_fraction; None for camera input, which is not
     inter-frame compressed). voice (n_seconds, 2) optional per-second F0 (semitones) and
     loudness while the subject speaks, for the arousal voice component (desktop app only; must
-    be on this function's per-second grid). Shared by file analysis and live sessions.
+    be on this function's per-second grid). hand: optional (hand_bpm, hand_valid) per second on
+    the same grid (desktop app, hand tracking on) for the q_hand confidence term. Shared by
+    file analysis and live sessions.
     """
     n, R = rgb.shape[:2]
     valid = np.all(np.isfinite(rgb), axis=2)  # (n, R)
@@ -114,7 +117,10 @@ def analyze_signals(rgb: np.ndarray, face_on: np.ndarray, blink: np.ndarray, pos
     motion_s = _window_mean(motion_f, fps, t, 2.0)
     face_ratio = _window_mean(face_on.astype(float), fps, t, window_s)
 
-    comps = stress.confidence_components(hr.snr, face_ratio, motion_win, hr.roi_bpm, hr.bpm)
+    if hand is not None and any(len(h) != len(t) for h in hand):
+        raise ValueError("hand series must have one value per second of the analysis grid")
+    comps = stress.confidence_components(hr.snr, face_ratio, motion_win, hr.roi_bpm, hr.bpm,
+                                         *(hand if hand is not None else (None, None)))
     conf = stress.confidence(hr.snr, face_ratio, motion_win, hr.roi_bpm, hr.bpm, comps)
     static_s = (_window_mean(static, fps, t, window_s) if static is not None
                 else np.full(len(t), np.nan))

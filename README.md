@@ -130,6 +130,20 @@ Blue areas usually mean hair or a beard, shadow, glare or glasses frames, the fa
 mixed in) or movement (the mouth while talking). Point the light at the face and keep hair off the
 forehead until the forehead and cheeks turn warm. The map shows signal quality, not feelings.
 
+**Hand heart rate (desktop app only, "Track hands", off by default).** When a hand is visible, the
+app also reads the pulse from the hand's skin (palm and fingertips, outlined in cyan) as a second,
+independent measurement of the same heart. Hold one hand still with the **palm towards the camera**
+(the palm side gives the stronger signal); keep it off the face. The side panel shows
+`HAND 74 BPM - 2 dB` and whether it agrees with the face, or why there is no hand value (*no hand*,
+*hand moving*, *weak hand signal*, *hand covers face*). When face and hand agree within a few BPM
+the confidence rises (up to x1.2); when they clearly differ (10 BPM or more) it falls, because one
+of the two readings must be disturbed. The heart rate shown is always the face's. Reports get the
+columns `hand_bpm`, `hand_snr`, `hand_valid`, `hand_motion`, `face_hand_delta` and a *Hand*
+line in the summary. It costs CPU: a second model runs on every 2nd frame,
+which made file processing about 45 % slower in our test (still faster than real time at 720p). Agreement
+only says that two skin sites show the same pulse; like everything here it says nothing about
+truthfulness - this is **not a lie detector**.
+
 ## Video magnification (MIT EVM and phase-based)
 
 A second tool reveals invisible changes in a video: the **pulse colour** of a face
